@@ -3,19 +3,14 @@ from collections import Counter, defaultdict
 import heapq
 import os
 import time
-from pathlib import Path
 import stat
 from metrics import GIB, PERSONAL, POOL
 
 
 def accounts():
-    # Read local accounts only. Avoid blocking on NSS or user-controlled NFS homes.
-    result = set()
-    for line in Path("/etc/passwd").read_text().splitlines():
-        fields = line.split(":")
-        if len(fields) == 7 and fields[5].startswith("/user_mount/home/"):
-            result.add(int(fields[2]))
-    return result - {0}
+    # Numeric effective UIDs, including newly created, LDAP and unmapped accounts.
+    # range membership is constant-time. 0 and the uid_t sentinel are never targets.
+    return range(1, 2**32 - 1)
 
 
 def parse_stat(raw):
@@ -118,7 +113,14 @@ def report(container_anon, allowed):
     groups = [dict(uid=u, sid=sid, pgid=pg, **s)
               for (u, sid, pg), s in jobs.items() if u in allowed]
     groups.sort(key=lambda s: s["anon"] + s["shmem"], reverse=True)
-    return dict(uid_stats=rows, group_hints=groups[:10], missed=missed,
+    # Keep the global top ten plus the largest visible group of each other UID.
+    included = {g["uid"] for g in groups[:10]}
+    hints = groups[:10]
+    for g in groups[10:]:
+        if g["uid"] not in included:
+            hints.append(g)
+            included.add(g["uid"])
+    return dict(uid_stats=rows, group_hints=hints, missed=missed,
                 all_rss_anon=total, anon_difference=container_anon - total,
                 pool_target=POOL, personal_policy=PERSONAL, shm=shm_status())
 

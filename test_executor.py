@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import Mock, patch, call
 
@@ -64,6 +65,41 @@ class Engine(unittest.TestCase):
                          (signal.SIGTERM,signal.SIGKILL) for fd in (800,801)])
         self.assertEqual(self.close.call_args_list, [call(800),call(801)])
         self.assertIsNone(self.step(13.1,True))
+
+    def test_auto_disarms_and_rechecks_next_job(self):
+        engine = ex.AutoExecutor()
+        self.addCleanup(engine.close)
+        first = proposal(self.group,10,True)
+        self.assertEqual(engine.advance(first,reading("critical"))["sent"],2)
+        self.clock.return_value = 10.2
+        self.assertIsNone(engine.advance(None,reading()))
+        self.clock.return_value = 15
+        self.assertIsNone(engine.advance(proposal(self.group,15,True),reading("critical")))
+        next_job = (LEADER._replace(pid=90,pgid=90,uid=3,start=701),)
+        self.members.return_value = next_job
+        self.inspect.side_effect = lambda pid:(next_job[0],b"S")
+        self.open.side_effect = [802]
+        self.assertEqual(engine.advance(proposal(next_job,15,True),reading("critical"))["sent"],1)
+        self.assertEqual(self.send.call_count,3)
+
+    def test_auto_root_and_untrusted_launchers(self):
+        engine = ex.AutoExecutor()
+        self.addCleanup(engine.close)
+        for index, new in ((3,0),(0,1),(6,"sshd"),(6,"node"),(6,"bash")):
+            msg = proposal(self.group,10,True)
+            msg["members"][0][index] = new
+            self.assertIsNone(engine.advance(msg,reading("critical")))
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_auto_renewal_and_expiry(self):
+        engine = ex.AutoExecutor()
+        self.addCleanup(engine.close)
+        self.assertEqual(engine.advance(proposal(self.group,10),reading())["signal"],"SIGTERM")
+        self.clock.return_value=12
+        self.assertIsNone(engine.advance(proposal(self.group,12,True),reading("critical")))
+        self.assertEqual(self.send.call_count,2)
+        self.assertEqual(self.close.call_count,2)
 
     def test_immediate_upgrade(self):
         self.step(10)
@@ -277,3 +313,39 @@ class Isolated(unittest.TestCase):
         self.assertFalse(engine.fds)
         with self.assertRaises(OSError):
             os.fstat(pinned)
+
+    def test_auto_socket_policy_and_real_child_only(self):
+        # Replace memory readings only. Use the control channel, real procfs,
+        # audit, identity checks and pidfd delivery for this isolated child.
+        p, manual = self.child(True)
+        m = manual.leader
+        engine = ex.AutoExecutor()
+        self.addCleanup(engine.close)
+        def snapshot():
+            current = round((time.monotonic()-start)*10*GIB)
+            return dict(t=time.monotonic(),limit=2008*GIB, current=1900*GIB+current,
+                        host_available=1000*GIB,anon=1800*GIB+current,shmem=0,
+                        file=0,file_dirty=0,file_writeback=0,active_file=0,inactive_file=0,
+                        kernel_stack=0,pagetables=0,sock=0,slab_unreclaimable=0,
+                        events={},psi=dict(some=0,full=0))
+        def report(total, allowed):
+            self.assertIn(m.uid,allowed)
+            raw = total-1500*GIB
+            return dict(uid_stats={m.uid:dict(anon=raw,shmem=0,residual_hint=raw)},
+                        group_hints=[dict(uid=m.uid,sid=m.sid,pgid=p.pid,
+                                          leader_start_ticks=m.start,anon=raw,shmem=0)],
+                        missed=0,shm=dict(level="normal"))
+        a,b = socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        start = time.monotonic()
+        with patch.object(memguard,"sample",snapshot), patch.object(memguard,"report",report), \
+             patch("sys.stdout",new_callable=io.StringIO) as out, \
+             ThreadPoolExecutor(1) as pool, a,b:
+            b.settimeout(6)
+            future = pool.submit(memguard.sampler,a,23,engine)
+            self.assertEqual(memguard.guardian(b,23,"auto"),0)
+            future.result(timeout=5)
+        self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
+        events = [json.loads(x)["intervention"] for x in out.getvalue().splitlines()
+                  if '"intervention"' in x]
+        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)])
+        self.assertEqual(admin.events(m.uid)[0]["kind"],"result")

@@ -1,6 +1,6 @@
 # Memory Guardian V2.1
 
-面向共享 Linux 训练容器的主机内存**观察、模拟与单作业保护工具**。开发基线：[V2.1.md](V2.1.md)。
+面向共享 Linux 训练容器的主机内存**观察、模拟与作业保护工具**。开发基线：[V2.1.md](V2.1.md)。
 
 `observe` 在前台有限次采样，输出 JSON Lines；`summary` 只从标准输入读取一次运行的结果。两者均不安装服务、不写业务文件、不发信号、不修改 PAM/cgroup、不操作 GPU 或用户终端。**不是限额执行器，不能保证预留内存或防止 OOM。**
 
@@ -14,13 +14,13 @@
 /usr/bin/python3 -IBS memguard.py observe --samples 56 | /usr/bin/python3 -IBS memguard.py summary
 ```
 
-默认只采样一次。56 次全局采样约 11 秒，并非输出 56 行。共用同一可见 cgroup v2 根、有限数字形式的 memory.max、swap 关闭、/proc 和 /dev/shm 可读为本版部署假设。账号范围是本地 /etc/passwd 中家目录位于 /user_mount/home/ 的非 root UID；修改账号后重启观察进程刷新。其他 UID 只作为残差背景计入。采样结果含 UID 和进程分组信息，请保存在管理员受控位置，勿提交到公开仓库。
+默认只采样一次。56 次全局采样约 11 秒，并非输出 56 行。共用同一可见 cgroup v2 根、有限数字形式的 memory.max、swap 关闭、/proc 和 /dev/shm 可读为本版部署假设。按进程的有效 UID 统计所有非 root 账号，低 UID、新增账号和没有本地 passwd 条目的 UID 都自动纳入，不需要重启。UID 0 只作为全局背景，混合身份进程不允许执行清退。采样结果含 UID 和进程分组信息，请保存在管理员受控位置，勿提交到公开仓库。
 
 * 子进程每 200 ms 采样，父进程通常每 2 秒更新用户，高压时目标 400 ms；风险切换与末次样本立即输出。进程间使用匿名非阻塞消息发送，输出堵塞时可能丢包；检查 seq、dropped、stale 和退出码。不是实时调度保证。
 * 所有容量都是字节，growth_Bps 为字节/秒，时间戳 sampled_at 为 Unix 秒。effective_estimate 只是估计；tte_s 为 null 表示趋势不足，非无限安全。
 * uid_stats 是按进程汇总的 RSS 分项，raw_flag=review 只表示需要核实；residual_hint 是保守估计，**不可当作 PSS**。uid_raw_delta 与 group_hints 也不能证明实际增量来自该用户或同一作业。missed 非零时不计算残差。
 * shm.level 单独报告共享内存容量压力。fallback 为极危且无新鲜用户快照时的快速扫描提示，元组为 RSS 字节、PID、启动时钟刻度。不得将其直接用于发送信号。
-* level=unknown、scan_error、stale、missed 均需要检查。采样缺失不是正常内存余量。`dry-run` 和 `protect` 遇到证据不全时暂停判定。
+* level=unknown、scan_error、stale、missed 均需要检查。采样缺失不是正常内存余量。`dry-run`、`auto` 和 `protect` 遇到证据不全时暂停判定。
 
 未采集程序参数、环境变量、文件内容或 GPU 数据。启动时只在观察器自身的硬限制范围内尝试提升 NOFILE 软限制，退出不改变登录会话。测试通过模拟输入复核高压分支，不需要在训练节点上分配大量内存。
 
@@ -30,7 +30,7 @@
 `observe` 保留相邻两次用户扫描的 `uid_raw_delta`，另输出 `growth_review`。按单调时间在最近 2～10 秒内选取最近和最远两个可用基线，相同则只报一次；不足 2 秒时为空。每个窗口包含：
 
 * `anon_shmem_delta`：容器 anon + shmem 净增量。只有容器和 UID 均净增长，并且至少有一个相邻区间同步增长，才按用户原始增量降序列出 `uid_hints`。用 `aligned_intervals / intervals` 区分单次突增和多次同步增长。新出现的 UID 以零为基线。
-* `groups`：仅列出整个窗口每次都在前十组、且 UID、SID、PGID、组长启动刻度均一致的增长组。新组、缺失组长或缺少中间记录的组不关联。它不是完整进程树，不能用作查杀名单。
+* `groups`：仅列出整个窗口每次都在保留列表内（全局前十组，另为其他各活跃 UID 保留最大一组）、且 UID、SID、PGID、组长启动刻度均一致的增长组。新组、缺失组长或缺少中间记录的组不关联。它不是完整进程树，不能用作查杀名单。
 * 漏扫、扫描报错、未知或超时样本不参与比较；丢包或全局采样间隔超过 500 ms 时从新样本重建历史。即便同步增长也可能来自 fork 共享页、其他用户或采样偏差。没有线索不代表没有泄漏。
 
 ## 如何阅读 summary
@@ -62,7 +62,7 @@ set -o pipefail
 
 ### 管理额度及事件
 
-管理员命令格式（`USER` 替换为受管本地账号）：
+管理员命令格式（`USER` 替换为非 root 本地账号或带引号的数字标识，如 `'#1001'`）：
 
 ```text
 /usr/bin/python3 -IBS memguard.py grant USER 1100G --ttl 12h
@@ -75,7 +75,7 @@ set -o pipefail
 
 ### 第六阶段：显式授权一个训练组
 
-**真实信号仅限管理员显式启动的 protect。默认不启用。** 用法：`/usr/bin/python3 -IBS memguard.py protect --leader PID --samples N`。仅在核实组长 PID 和作业、确认可接受丢失未保存进度后运行。前台有限次，独占锁 /run/memory-guardian.lock；启动检查容量 2008 GiB、swap 上限为零、受管账号和组边界。每次重新启动都要重新授权。不会按 UID 清场，不会自动改选其他作业。
+**protect 是单作业真实信号模式。全用户模式见下节，两者互斥。** 用法：`/usr/bin/python3 -IBS memguard.py protect --leader PID --samples N`。仅在核实组长 PID 和作业、确认可接受丢失未保存进度后运行。前台有限次，独占锁 /run/memory-guardian.lock；启动检查容量 2008 GiB、swap 上限为零、受管账号和组边界。每次重新启动都要重新授权。不会按 UID 清场，不会自动改选其他作业。
 
 Guardian 只提交经过审核的提案，先记录意图；Emergency 独占 pidfd，固定全部句柄后重新核实，禁止用数字 PID 兜底。常规 TERM 后，连续获得新鲜批准且超过 3 秒才允许同句柄 KILL；紧急确认可跳过等待。超过 1 秒没有续批会解除待升级状态并关闭句柄。执行失败或成员变化可能只完成部分投递；阻塞任务不重复清退。终端通知为尽力投递，不能代替审计。前台 Ctrl+C 或采样结束即停止后续保护，回到 dry-run；已发送的信号不可撤销。protect 不提供常驻、自启动、自动恢复、全节点批量授权或 strict。
 
@@ -83,11 +83,15 @@ Guardian 只提交经过审核的提案，先记录意图；Emergency 独占 pid
 
 运行上方 unittest discover。测试使用合成指标、临时数据库和独立 PTY。Linux root 集成测试只向测试自行启动的独立会话子进程投递真实信号，包含一次约 3 秒的升级验证；无 root 或 pidfd 时需检查跳过项。不会向正在运行的训练任务发测试信号。真实 checkpoint、NFS 停顿、OOM 不在测试节点上人为制造。
 
-## H200 容器内常驻部署（仅模拟）
+## H200 容器内常驻部署（模拟或自动保护）
 
-安装布局：/opt/memory-guardian/releases/版本号 为 root 所有的应用副本，/opt/memory-guardian/current 指向当前版本。/usr/local/bin/memguard 用 /usr/bin/python3 -IBS 启动前台 CLI；/usr/local/bin/memguardctl 仅限 root，运行 service.py。管理程序没有开启真实信号的选项。与前台 protect 分开，**不是自动查杀服务**。
+安装布局：/opt/memory-guardian/releases/版本号 为 root 所有的应用副本，/opt/memory-guardian/current 指向当前版本。/usr/local/bin/memguard 用 /usr/bin/python3 -IBS 启动前台 CLI；/usr/local/bin/memguardctl 仅限 root，运行 service.py。**start-auto 会真实终止符合条件的训练进程，可能丢失未保存的进度。** 此服务既不清空用户的所有进程，也不修改 cgroup。全用户指 UID 范围，不代表所有程序都是终止目标。
 
-* 启动：`memguardctl start`，约 2 秒后用 `memguardctl status` 查看状态、采样序号、活跃账号数、判定和重启次数。重复启动不会创建第二套采集器。
+* 从模拟切换到自动：`memguardctl stop && memguardctl start-auto`。检查 `memguardctl status` 中 state=running、mode=auto、scope=all_nonroot。切回模拟：`memguardctl stop && memguardctl start`。已经发送的信号不可撤回。
+* auto 沿用 dry-run 的判定和训练组边界，所有非零 UID 同等适用。进程组符合条件后无需管理员提供 PID；先记审计，再由唯一执行器复核和发信号。一次处理一组，结束或续批中断后清空历史、冷却 4 秒再独立评估。相同 UID、组长 PID、启动时刻的组合在本轮内不重复启动清退。重启后重建历史，重新判定。无法确认的普通 Python 进程、SSH、编辑器和系统服务不按内存排名清退。
+* 管理员核对：`memguard events USER` 查询意图和结果。日志里的 would_term/would_kill 是判定，只有 intervention.sent 才表示成功投递。users 只统计当前活跃非 root UID 数，不是静态账号总数。
+
+* 模拟启动：`memguardctl start`，约 2 秒后用 `memguardctl status` 查看状态、采样序号、活跃账号数、判定和重启次数。重复启动不会创建第二套采集器。
 * 停用或回滚到未启用状态：`memguardctl stop`。等待完成，再检查 status 输出 stopped（退出码 1）。保留日志和版本目录。切换已核验的版本前先停用，切换 current 后手动启动。
-* 守护进程仅在本容器存活期间有效。它会在 dry-run 子进程退出或 15 秒无输出时重启采集，重试退避 1～30 秒；每 432001 次样本正常换一轮。自身崩溃、容器重启或重建不自动恢复，须由管理员或平台重新启动/部署。
+* 守护进程仅在本容器存活期间有效。它会在所选模式的子进程退出或 15 秒无输出时重启采集，重试退避 1～30 秒；每 432001 次样本正常换一轮。自身崩溃、容器重启或重建不自动恢复，须由管理员或平台重新启动/部署。
 * 日志 /var/log/memory-guardian/samples.jsonl 仅 root 可读，32 MiB 一份，保留 4 个历史文件和当前文件。可能跨多轮或只含部分运行，不能直接当作完整单次输入传给 summary。运行状态和独占锁在 /run/memory-guardian/。不把采样记录或密钥提交到仓库。

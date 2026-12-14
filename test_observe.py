@@ -92,6 +92,23 @@ class Attribution(unittest.TestCase):
         self.assertIsNone(r["residual_hint"])
         self.assertEqual(r["raw_flag"], "normal")
 
+    def test_all_nonroot_no_home_or_passwd_dependency(self):
+        allowed = users.accounts()
+        self.assertNotIn(0,allowed)
+        self.assertNotIn(-1,allowed)
+        self.assertNotIn(4294967295,allowed)
+        for uid in (1,7,999,1000,65534,20000000):
+            self.assertIn(uid,allowed)
+        counts = {u:Counter(anon=G,shmem=0) for u in (0,2,20000000)}
+        groups = {(2,3,n):Counter(anon=2*G,shmem=0) for n in range(10,20)}
+        groups[20000000,4,5] = Counter(anon=G,shmem=0)
+        groups[0,4,6] = Counter(anon=10*G,shmem=0)
+        with patch.object(users,"scan",return_value=(counts,groups,0)), \
+             patch.object(users,"shm_status",return_value={}):
+            r = users.report(3*G, allowed)
+        self.assertEqual(set(r["uid_stats"]),{2,20000000})
+        self.assertEqual({s["uid"] for s in r["group_hints"]},{2,20000000})
+
     def test_proc_name_and_pid_fields(self):
         raw = b"12 (a ) b\nc) S 1 222 333 " + b"0 "*15 + b"654 0"
         self.assertEqual(users.parse_stat(raw), (b"S",1,222,333,654))

@@ -24,7 +24,7 @@ class Service(unittest.TestCase):
         code = ("import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
                 "import service; service.RUN=Path(sys.argv[2])/'run'; "
                 "service.LOG=Path(sys.argv[2])/'logs'; "
-                "service.COMMAND=[sys.executable,'-IBS',sys.argv[2]+'/worker.py']; "
+                "service.COMMAND=[sys.executable,'-IBS',sys.argv[2]+'/worker.py','dry-run']; "
                 "sys.exit(service.control(sys.argv[3]))")
         return subprocess.run([sys.executable,"-IBS","-c",code,str(service.HERE),
                                str(self.base),action], capture_output=True, timeout=12, text=True)
@@ -67,7 +67,7 @@ class Service(unittest.TestCase):
         self.assertNotEqual(self.ctl("start").returncode,0)
         (self.base/"run").chmod(0o700)
 
-    def test_no_protect_switch(self):
+    def test_default_has_no_real_signals(self):
         self.assertIn("dry-run",service.COMMAND)
         self.assertNotIn("protect",service.COMMAND)
         self.assertNotIn("--leader",service.COMMAND)
@@ -80,3 +80,17 @@ class Service(unittest.TestCase):
         state = self.ctl("status")
         self.assertEqual(state.returncode,0,state.stdout)
         self.assertEqual(json.loads(state.stdout)["restarts"],1)
+
+    def test_auto_explicit_and_rollback(self):
+        (self.base/"worker.py").write_text(
+            "import json,sys,time\n"
+            "print(json.dumps(dict(mode=sys.argv[1],seq=1,dropped=0,"
+            "decision=dict(action='observe'))),flush=True)\ntime.sleep(15)\n")
+        self.assertEqual(self.ctl("start-auto").returncode,0)
+        time.sleep(0.5)
+        status = json.loads(self.ctl("status").stdout)
+        self.assertEqual(status["mode"],"auto")
+        self.assertEqual(status["scope"],"all_nonroot")
+        self.assertNotEqual(self.ctl("start").returncode,0)
+        self.assertEqual(self.ctl("stop").returncode,0)
+        self.assertEqual(self.ready()["mode"],"dry-run")

@@ -28,6 +28,15 @@ class Inputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             admin.user_id("root")
 
+    def test_no_home_filter_and_no_root_alias(self):
+        passwd = "daemon:x:1:1::/usr/sbin:/bin/false\nother:x:0:0::/root:/bin/sh"
+        with patch.object(Path,"read_text",return_value=passwd):
+            self.assertEqual(admin.user_id("daemon"),1)
+            self.assertEqual(admin.user_id("#20000000"),20000000)
+            for name in ("#0","other","#4294967295"):
+                with self.assertRaises(ValueError):
+                    admin.user_id(name)
+
     def test_other_uid_access_denied(self):
         with patch.object(os,"geteuid",return_value=1234):
             with self.assertRaises(PermissionError):

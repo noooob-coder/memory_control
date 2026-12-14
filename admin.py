@@ -18,10 +18,11 @@ ERRORS = (OSError, ValueError, sqlite3.Error)
 def user_id(name):
     for line in Path("/etc/passwd").read_text().splitlines():
         fields = line.split(":")
-        if (len(fields) == 7 and fields[0] == name and int(fields[2]) > 0 and
-                fields[5].startswith("/user_mount/home/")):
+        if len(fields) == 7 and fields[0] == name and 0 < int(fields[2]) < 2**32 - 1:
             return int(fields[2])
-    raise ValueError("not a managed local account")
+    if re.fullmatch(r"#[1-9][0-9]{0,9}", name) and int(name[1:]) < 2**32 - 1:
+        return int(name[1:])
+    raise ValueError("expected a non-root account name or #UID")
 
 
 def parse(limit, ttl):

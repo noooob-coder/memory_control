@@ -91,7 +91,7 @@ def summary(lines):
     for index, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
-            if row["mode"] not in ("observe", "dry-run", "protect") or type(row["seq"]) is not int or row["seq"] <= last:
+            if row["mode"] not in ("observe", "dry-run", "protect", "auto") or type(row["seq"]) is not int or row["seq"] <= last:
                 raise ValueError
             last = row["seq"]
             if index == 1:

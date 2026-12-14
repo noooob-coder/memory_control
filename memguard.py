@@ -92,6 +92,9 @@ def guardian(channel, samples, mode="observe", leader=None):
     history = deque(maxlen=55)
     previous = None
     disarmed = False
+    auto = mode == "auto"
+    retired = set()
+    last_request = resume_at = 0
     while True:
         raw = channel.recv(16384)
         if not raw:
@@ -107,6 +110,14 @@ def guardian(channel, samples, mode="observe", leader=None):
             event = packet["intervention"]
             executor.receipt(leader, event)
             disarmed = event["status"] != "sent" or event["signal"] == "SIGKILL"
+        if auto and leader and (disarmed or tick - last_request > 1):
+            retired.add(executor.key(leader))
+            leader = None
+            last_request = 0
+            confirmed = ()
+            history.clear()
+            resume_at = tick + 4
+            disarmed = False
         age = time.monotonic() - tick
         if age > 1:
             history.clear()
@@ -138,8 +149,16 @@ def guardian(channel, samples, mode="observe", leader=None):
                     packet["decision"] = dict(action="hold", reason="policy_unavailable")
             if seq < samples and "uid_stats" in packet and not packet["missed"] and not packet.get("stale"):
                 proposal = None
+                if (auto and not leader and confirmed and tick >= resume_at and
+                        packet["decision"]["action"] in ("would_term", "would_kill") and
+                        executor.key(confirmed[0]) not in retired):
+                    leader = confirmed[0]
                 if leader and not disarmed:
                     proposal = executor.request(leader, confirmed, packet, tick)
+                    if proposal:
+                        last_request = tick
+                    elif auto and not last_request:
+                        leader = None
                 try:
                     channel.send(proposal or struct.pack("d", tick), socket.MSG_DONTWAIT)
                 except (BlockingIOError, BrokenPipeError, ConnectionResetError):
@@ -161,6 +180,8 @@ def main():
     protect = commands.add_parser("protect", help="allow real signals for one approved job only")
     protect.add_argument("--leader", type=int, required=True, help="training launcher PID")
     protect.add_argument("--samples", type=int, required=True)
+    auto = commands.add_parser("auto", help="real signals for confirmed non-root training jobs")
+    auto.add_argument("--samples", type=int, required=True)
     commands.add_parser("summary", help="summarize one JSONL run from stdin")
     grant = commands.add_parser("grant")
     grant.add_argument("user")
@@ -186,9 +207,12 @@ def main():
     if args.samples < 1:
         parser.error("--samples must be positive")
     prepare_fds()
-    if args.mode == "protect":
+    if args.mode in ("protect", "auto"):
         try:
             with executor.exclusive():
+                if args.mode == "auto":
+                    executor.preflight()
+                    return run(args)
                 return run(args, executor.enroll(args.leader))
         except admin.ERRORS + (StopIteration, IndexError) as exc:
             parser.error(str(exc))
@@ -202,6 +226,8 @@ def run(args, leader=None):
         reader.close()
         with writer:
             engine = executor.Executor(leader) if leader else None
+            if args.mode == "auto":
+                engine = executor.AutoExecutor()
             try:
                 sampler(writer, args.samples, engine)
             except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):

@@ -1,4 +1,4 @@
-"""Opt-in foreground protection. Only the sampling child owns signal handles."""
+"""Manual and automatic job protection. Only the sampling child owns signal handles."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -29,11 +29,16 @@ def exclusive():
         os.close(fd)
 
 
-def enroll(pid):
+def preflight():
     if os.geteuid() != 0 or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise PermissionError("protect requires root and pidfd support")
     if int((CG / "memory.max").read_text()) != 2008*GIB or int((CG / "memory.swap.max").read_text()):
         raise ValueError("capacity or swap changed; review policy")
+    admin.limits()
+
+
+def enroll(pid):
+    preflight()
     leader, _ = jobs.inspect(pid)
     if pid <= 1 or leader.pgid != pid or leader.uid not in accounts():
         raise ValueError("not a managed job leader")
@@ -49,11 +54,12 @@ def identity(m):
 def request(leader, group, packet, tick):
     """Guardian audits intent before handing a fresh proposal to the sampler."""
     decision = packet["decision"]
-    if not group or group[0] != leader or decision["action"] not in ("would_term","would_kill"):
+    if (not group or group[0] != leader or leader.uid not in accounts() or leader.pid <= 1
+            or decision["action"] not in ("would_term","would_kill")):
         return None
     if time.monotonic() - tick > 1:
         return None
-    info = dict(seq=packet["seq"], pgid=leader.pid, start=leader.start,
+    info = dict(seq=packet["seq"], pgid=leader.pid, start=leader.start, target_uid=leader.uid,
                 reason=decision["reason"], level=packet["level"],
                 effective_estimate=packet["effective_estimate"])
     admin.record(leader.uid, "intent", **info)
@@ -62,9 +68,19 @@ def request(leader, group, packet, tick):
 
 
 def receipt(leader, event):
+    if (event["target_uid"], event["pgid"], event["start"]) != key(leader):
+        raise ValueError("unexpected job receipt")
     admin.record(leader.uid, "result", **event)
     if event["sent"]:
         admin.notify(leader.uid, leader.tty, leader.pid)
+
+
+def key(leader):
+    return leader.uid, leader.pid, leader.start
+
+
+def decode(row):
+    return jobs.Member(*row[:6], row[6].encode("ascii"), row[7])
 
 
 class Executor:
@@ -100,7 +116,7 @@ class Executor:
                 or (urgent and (reading["level"] not in ("critical", "emergency")
                     or reading["local_estimate"] >= 250*GIB))):
             return None
-        group = tuple(jobs.Member(*r[:6], r[6].encode("ascii"), r[7]) for r in message["members"])
+        group = tuple(map(decode, message["members"]))
         if not group or group[0] != self.leader or len(group) > 128:
             return None
         if self.deadline is not None and tuple(self.fds) != group:
@@ -142,4 +158,40 @@ class Executor:
         finally:
             if self.finished:
                 self.close()
+        return result
+
+
+class AutoExecutor:
+    """One verified job at a time, with no carry-over of approval or pidfds."""
+    def __init__(self):
+        self.current = None
+        self.retired = set()
+        self.resume_at = 0
+
+    def close(self):
+        if self.current:
+            self.current.close()
+            self.current = None
+
+    def advance(self, message, reading):
+        now = time.monotonic()
+        if self.current:
+            self.current.advance(None, reading)
+            if self.current.finished:
+                self.retired.add(key(self.current.leader))
+                self.close()
+                self.resume_at = now + 3
+        if not message or not message["members"] or now < self.resume_at:
+            return None
+        leader = decode(message["members"][0])
+        if (leader.uid not in accounts() or leader.pid <= 1 or leader.pid != leader.pgid
+                or leader.name not in jobs.LAUNCHERS or key(leader) in self.retired):
+            return None
+        if self.current and self.current.leader != leader:
+            return None
+        if not self.current:
+            self.current = Executor(leader)
+        result = self.current.advance(message, reading)
+        if not result and self.current.deadline is None:
+            self.close()
         return result

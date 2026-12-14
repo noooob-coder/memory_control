@@ -1,4 +1,4 @@
-"""Root-only, container-local supervisor. Always starts dry-run, never protect."""
+"""Root-only, container-local supervisor. Normal start is dry-run; start-auto explicitly enables signals."""
 import fcntl
 import json
 import logging
@@ -15,6 +15,7 @@ import time
 RUN = Path("/run/memory-guardian")
 LOG = Path("/var/log/memory-guardian")
 HERE = Path(__file__).resolve().parent
+MODE = "dry-run"
 COMMAND = ["/usr/bin/python3", "-IBS", str(HERE / "memguard.py"),
            "dry-run", "--samples", "432001"]
 
@@ -29,7 +30,7 @@ def directory(path):
 def publish(state, **fields):
     temp = RUN / "status.tmp"
     temp.write_text(json.dumps(dict(state=state, pid=os.getpid(), updated=time.time(),
-                                    mode="dry-run", release=HERE.name, **fields)))
+                                    mode=MODE, scope="all_nonroot", release=HERE.name, **fields)))
     temp.replace(RUN / "status.json")
 
 
@@ -48,7 +49,7 @@ def monitor(proc, log, restarts):
         while b"\n" in buffer:
             line, buffer = buffer.split(b"\n", 1)
             row = json.loads(line)
-            if row["mode"] != "dry-run":
+            if row["mode"] != MODE:
                 raise ValueError("unexpected mode")
             log.info(line.decode())
             last = time.monotonic()
@@ -99,8 +100,12 @@ def supervise():
 
 
 def control(action):
+    global MODE
+    if action not in ("start", "start-auto", "status", "stop"):
+        raise ValueError("invalid control action")
     if os.geteuid() != 0:
         raise PermissionError("root required")
+    MODE = "auto" if action == "start-auto" else "dry-run"
     os.umask(0o077)
     directory(RUN)
     directory(LOG)
@@ -121,12 +126,16 @@ def control(action):
             status = json.loads((RUN / "status.json").read_text())
             status["age_s"] = round(time.time() - status["updated"], 2)
             print(json.dumps(status))
+            if action in ("start", "start-auto") and status["mode"] != MODE:
+                return 1
             return int(status["state"] != "running" or not 0 <= status["age_s"] <= 15
                        or status.get("stale") or status.get("scan_error") is not None
                        or status.get("level") == "unknown" or status.get("reason") == "policy_unavailable")
-        if action != "start":
+        if action not in ("start", "start-auto"):
             print("stopped")
             return int(action == "status")
+        if MODE == "auto":
+            COMMAND[COMMAND.index("dry-run")] = "auto"
         (RUN / "stop").unlink(missing_ok=True)
         publish("starting")
         if os.fork():
@@ -142,6 +151,6 @@ def control(action):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in ("start","status","stop"):
-        sys.exit("usage: memguardctl start|status|stop")
+    if len(sys.argv) != 2 or sys.argv[1] not in ("start","start-auto","status","stop"):
+        sys.exit("usage: memguardctl start|start-auto|status|stop")
     sys.exit(control(sys.argv[1]))
