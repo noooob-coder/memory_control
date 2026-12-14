@@ -64,8 +64,9 @@ class Forecast(unittest.TestCase):
         self.assertIsNone(m.psi_pct(b, dict(t=.4, psi={"some":0}), "some"))
 
     def test_risk_boundaries(self):
-        for free, expected in [(500,"normal"), (350,"attention"), (250,"warning"),
-                               (150,"danger"), (149,"emergency")]:
+        for free, expected in [(256,"normal"), (255,"attention"), (192,"attention"),
+                               (191,"warning"), (128,"warning"), (127,"danger"),
+                               (64,"danger"), (63,"emergency")]:
             self.assertEqual(m.classify(free*G, None), expected)
         self.assertEqual(m.classify(300*G, 3), "critical")
 

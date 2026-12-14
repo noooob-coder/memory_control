@@ -9,7 +9,7 @@ import time
 
 import admin
 import jobs
-from metrics import CG, GIB, reserve_grace
+from metrics import CG, EARLY, GIB, local_urgent, reserve_grace
 from policy import PRESSURE
 from users import accounts
 
@@ -65,7 +65,8 @@ def request(leader, group, packet, tick):
     if decision["reason"] == "personal_limit":
         info.update(limit=decision["limit"], residual_hint=decision["residual_hint"])
     if decision["reason"] == "global_reserve":
-        info.update(local_estimate=packet["local_estimate"], reserve_target=decision["reserve_target"],
+        info.update(local_estimate=packet["local_estimate"], local_tte_s=packet.get("local_tte_s"),
+                    reserve_target=decision["reserve_target"],
                     group_raw=decision["group_raw"], grace_s=decision["grace_s"])
     admin.record(leader.uid, "intent", **info)
     return json.dumps(dict(tick=tick, info=info, action=decision["action"],
@@ -123,9 +124,9 @@ class Executor:
                 or not 0 <= now - message["tick"] <= 1 or reading.get("sample_gap")
                 or reading["level"] == "unknown" or reading["limit"] != 2008*GIB
                 or (info["reason"] == "local_pressure" and (reading["level"] not in PRESSURE
-                    or reading["local_estimate"] >= 250*GIB))
-                or (urgent and not reserve and (reading["level"] not in ("critical", "emergency")
-                    or reading["local_estimate"] >= 250*GIB))):
+                    or reading["local_estimate"] >= EARLY))
+                or (urgent and not reserve and (info["reason"] != "local_pressure"
+                    or not local_urgent(reading)))):
             return None
         group = tuple(map(decode, message["members"]))
         if not group or group[0] != self.leader or len(group) > 128:

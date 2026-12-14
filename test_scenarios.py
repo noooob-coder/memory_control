@@ -43,7 +43,7 @@ def replay(kind, grant=None):
                 m.update(current=1800*G+inc,anon=1400*G,file=400*G+inc,
                          file_dirty=390*G+inc)
             if kind == "urgent":
-                m.update(current=1890*G+inc)
+                m.update(current=1930*G+inc)
             if kind == "shm":
                 m.update(current=800*G,anon=740*G)
             snapshots.append(m)

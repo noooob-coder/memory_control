@@ -49,6 +49,18 @@ class Policy(unittest.TestCase):
             s.update(change)
             self.assertNotIn("target", decide(s, {}))
 
+    def test_early_growth_boundary(self):
+        for free in (128,191,192,255):
+            s = sample(300,100,"critical")
+            s.update(local_estimate=free*G, effective_estimate=G, local_tte_s=30)
+            d = decide(s,{})
+            if free < 192:
+                self.assertEqual(d["reason"],"local_pressure")
+                self.assertFalse(d["urgent"])
+            else:
+                self.assertEqual(d["action"],"alert")
+                self.assertNotIn("target",d)
+
     def test_incomplete(self):
         for change in (dict(level="unknown"),dict(missed=1),dict(scan_error="x"),
                        dict(dropped=1),dict(sample_gap=True),dict(stale=True)):
@@ -70,6 +82,7 @@ class Policy(unittest.TestCase):
             evaluate(s, {}, old)
             self.assertEqual(s["decision"]["action"], "would_term")
             s["level"] = "critical"
+            s["local_tte_s"] = 2
             evaluate(s, {}, old)
             self.assertEqual(s["decision"]["action"], "would_kill")
             evaluate(s, {}, (LEADER,))

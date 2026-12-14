@@ -4,8 +4,11 @@ import time
 
 GIB = 1 << 30
 PERSONAL = 768 * GIB
-POOL = 1700 * GIB
-RESERVE = 2008 * GIB - POOL
+RESERVE = 128 * GIB
+POOL = 2008 * GIB - RESERVE
+EMERGENCY = 64 * GIB
+EARLY = 192 * GIB
+ALERT = 256 * GIB
 CG = Path("/sys/fs/cgroup")
 PROXY = ("anon", "shmem", "kernel_stack", "pagetables", "sock", "slab_unreclaimable")
 
@@ -69,39 +72,44 @@ def trends(rows):
         n += 1
         dt = last["t"] - a["t"]
         if n >= 3 and dt >= 0.6 - 1e-9:
-            return rates, round(headroom(last) * dt / (proxy(last) - proxy(a)), 3)
-    return rates, None
+            speed = (proxy(last) - proxy(a)) / dt
+            return rates, round(headroom(last) / speed, 3), round(local_headroom(last) / speed, 3)
+    return rates, None, None
 
 
 def classify(free, tte):
     if tte is not None and tte <= 3:
         return "critical"
-    for boundary, level in ((150, "emergency"), (250, "danger"),
-                            (350, "warning"), (500, "attention")):
-        if free < boundary * GIB:
+    for boundary, level in ((EMERGENCY, "emergency"), (RESERVE, "danger"),
+                            (EARLY, "warning"), (ALERT, "attention")):
+        if free < boundary:
             return level
     return "normal"
 
 
 def reserve_grace(m):
-    """Seconds before escalation, or None when local reserve is intact."""
+    """Recheck container pressure independently of host MemAvailable."""
     free = m.get("local_estimate")
-    if (m.get("limit") != POOL + RESERVE or free is None or free >= RESERVE
-            or m.get("writeback_pending")):
+    if m.get("limit") != POOL + RESERVE or free is None:
         return None
-    if free < 150*GIB or (m["level"] == "critical" and free == m.get("effective_estimate")):
+    if local_urgent(m):
         return 0
-    return 1 if free < 200*GIB else 3
+    return 1 if free < RESERVE and not m.get("writeback_pending") else None
+
+
+def local_urgent(m):
+    tte = m.get("local_tte_s")
+    return m["local_estimate"] < EMERGENCY or (tte is not None and tte <= 3)
 
 
 def summarize(rows):
     m = rows[-1]
     free = headroom(m)
-    rates, tte = trends(rows)
+    rates, tte, local_tte = trends(rows)
     local = local_headroom(m)
-    # Bound the deferral for a dirty-only dip. Never defer below 150 GiB.
+    # Bound the deferral for a dirty-only dip. Never defer emergencies.
     pending = False
-    if (150*GIB <= local < RESERVE <= local + m["file_dirty"] + m["file_writeback"]
+    if (EMERGENCY <= local < RESERVE <= local + m["file_dirty"] + m["file_writeback"]
             and proxy(m) <= POOL and tte is None):
         since = m["t"]
         for prior in reversed(rows):
@@ -115,7 +123,7 @@ def summarize(rows):
                 host_available=m["host_available"],
                 anon=m["anon"], shmem=m["shmem"], file=m["file"],
                 dirty=m["file_dirty"], writeback=m["file_writeback"],
-                hard_proxy=proxy(m), growth_Bps=rates, tte_s=tte,
+                hard_proxy=proxy(m), growth_Bps=rates, tte_s=tte, local_tte_s=local_tte,
                 level=classify(free, tte), events=m["events"],
                 psi_pct={k: psi_pct(rows[-2], m, k) if len(rows) > 1 else None
                          for k in ("some", "full")})

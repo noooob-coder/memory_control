@@ -24,7 +24,8 @@ from test_policy import LEADER, WORKER
 
 
 def reading(level="danger"):
-    return dict(level=level, limit=2008*GIB, local_estimate=100*GIB)
+    return dict(level=level, limit=2008*GIB, local_estimate=(50 if level=="emergency" else 100)*GIB,
+                local_tte_s=2 if level=="critical" else None)
 
 
 def proposal(group, now, urgent=False):
@@ -63,25 +64,34 @@ class Engine(unittest.TestCase):
         return self.engine.advance(msg,current)
 
     def test_reserve_rechecks_before_kill(self):
-        self.assertIsNone(self.reserve(10,308))
-        self.assertIsNone(self.reserve(10,205,True))
+        self.assertIsNone(self.reserve(10,128))
+        self.assertIsNone(self.reserve(10,64,True))
         self.open.assert_not_called()
-        self.assertEqual(self.reserve(10,180)["signal"],"SIGTERM")
-        self.assertIsNone(self.reserve(10.6,180))
-        self.assertIsNone(self.reserve(11,310))
+        self.assertEqual(self.reserve(10,127)["signal"],"SIGTERM")
+        self.assertIsNone(self.reserve(10.6,100))
+        self.assertIsNone(self.reserve(11,128))
         self.assertEqual(self.send.call_count,2)
 
     def test_reserve_shortens_deadline(self):
-        self.assertEqual(self.reserve(10,268)["signal"],"SIGTERM")
-        self.assertIsNone(self.reserve(10.6,180))
-        self.assertEqual(self.reserve(11,180)["signal"],"SIGKILL")
+        self.assertEqual(self.reserve(10,100)["signal"],"SIGTERM")
+        self.assertIsNone(self.reserve(10.6,70))
+        self.assertEqual(self.reserve(10.8,63,True)["signal"],"SIGKILL")
         self.assertEqual(self.open.call_count,2)
 
-    def test_reserve_grace_three_seconds(self):
-        self.assertEqual(self.reserve(10,260)["signal"],"SIGTERM")
-        for t in (10.5,11,11.5,12,12.5,12.99):
-            self.assertIsNone(self.reserve(t,260))
-        self.assertEqual(self.reserve(13,260)["signal"],"SIGKILL")
+    def test_reserve_grace_one_second(self):
+        self.assertEqual(self.reserve(10,88)["signal"],"SIGTERM")
+        self.assertIsNone(self.reserve(10.99,88))
+        self.assertEqual(self.reserve(11,88)["signal"],"SIGKILL")
+
+    def test_recheck_local_tte_above_reserve(self):
+        msg = proposal(self.group,10,True)
+        msg["info"]["reason"] = "global_reserve"
+        current = dict(reading("critical"), local_estimate=300*GIB,
+                       effective_estimate=20*GIB, local_tte_s=3.1)
+        self.assertIsNone(self.engine.advance(msg,current))
+        self.open.assert_not_called()
+        current["local_tte_s"] = 3
+        self.assertEqual(self.engine.advance(msg,current)["signal"],"SIGKILL")
 
     def test_deadline_reuses_handles(self):
         self.assertEqual(self.step(10)["sent"], 2)
@@ -226,6 +236,20 @@ class Engine(unittest.TestCase):
                 ex.receipt(LEADER,result)
                 notify.assert_called_once_with(LEADER.uid, LEADER.tty, LEADER.pid)
 
+    def test_attention_accelerates_uid_scans_without_signals(self):
+        chan = Mock()
+        chan.recv.side_effect = [json.dumps(dict(anon=5, shmem=0, tick=10+i/5, seq=i+1,
+            level="attention", effective_estimate=220*GIB, local_estimate=220*GIB,
+            growth_Bps={"1":0})) for i in range(6)]
+        self.clock.side_effect = [t for i in range(6) for t in (10+i/5,10+i/5)]
+        report = dict(uid_stats={},missed=0,group_hints=[],shm=dict(level="normal"))
+        with patch.object(memguard,"report",return_value=report) as scan, \
+             patch.object(admin,"limits",return_value={}), patch("sys.stdout",new_callable=io.StringIO):
+            self.assertEqual(memguard.guardian(chan,6,"auto"),0)
+            self.assertGreater(scan.call_count,2)
+            self.assertTrue(all(len(c.args[0]) == 8 for c in chan.send.call_args_list))
+        self.audit.assert_not_called()
+
     def test_guardian_authorization_only_for_matching_leader(self):
         for leader, expected in [(LEADER,True),(LEADER._replace(start=11),False),(None,False)]:
             chan = Mock()
@@ -363,7 +387,9 @@ class Isolated(unittest.TestCase):
             if quota:
                 current = -900*GIB
             if reserve:
-                current = -72*GIB
+                current = 8*GIB
+            elif not quota:
+                current += 50*GIB
             return dict(t=time.monotonic(),limit=2008*GIB, current=1900*GIB+current,
                         host_available=1000*GIB,anon=1800*GIB+current,shmem=0,
                         file=0,file_dirty=0,file_writeback=0,active_file=0,inactive_file=0,

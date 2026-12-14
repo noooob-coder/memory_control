@@ -1,9 +1,9 @@
 """Read-only policy. Evidence is not permission to send a signal."""
 import jobs
-from metrics import GIB, PERSONAL, RESERVE, reserve_grace
+from metrics import EARLY, GIB, PERSONAL, RESERVE, local_urgent, reserve_grace
 from review import rss
 
-PRESSURE = ("danger", "emergency", "critical")
+PRESSURE = ("warning", "danger", "emergency", "critical")
 
 
 def decide(row, grants):
@@ -30,11 +30,11 @@ def decide(row, grants):
             return dict(result, action="hold", reason="reserve_baseline")
         return dict(result, action="rank", reason="global_reserve", urgent=grace == 0,
                     grace_s=grace, reserve_target=RESERVE)
-    pressure = row["level"] in PRESSURE
+    pressure = row["level"] in PRESSURE or row["level"] == "attention"
     if pressure or result["reviews"] or row["shm"]["level"] != "normal":
         result.update(action="alert", reason="pressure" if pressure else
                       "personal" if result["reviews"] else "shm")
-    local = (pressure and row["local_estimate"] < 250 * GIB and
+    local = (row["level"] in PRESSURE and row["local_estimate"] < EARLY and
              (row["growth_Bps"]["1"] or 0) > 0)
     if (over or local) and row.get("growth_review"):
         choice = growth_candidate(row, result, over, local)
@@ -82,7 +82,7 @@ def growth_candidate(row, result, over, local):
         return None
     reason = "local_pressure" if local else "personal_growth"
     return dict(result, action="candidate", reason=reason, target=choices[0],
-                urgent=local and row["level"] in ("critical", "emergency"),
+                urgent=local and local_urgent(row),
                 interval_s=recent["interval_s"], anon_shmem_delta=growth)
 
 
@@ -120,6 +120,12 @@ def evaluate(row, grants, previous, retired=(), active=None):
             decision.update(action="candidate", target=target, group_raw=size)
         else:
             decision.update(action="alert", reason="reserve_no_verified_job")
+    elif (decision["action"] == "alert" and decision["reason"] == "pressure"
+          and RESERVE <= row["local_estimate"] < EARLY):
+        # Pre-verify only; an alert cannot authorize a signal.
+        target, group, size = ranked_job(row, retired, active, previous)
+        if group:
+            decision.update(preview=target, group_raw=size)
     elif decision["action"] == "candidate":
         group = jobs.members(decision["target"])
     if decision["action"] == "candidate":

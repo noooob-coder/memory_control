@@ -20,8 +20,11 @@ class Inputs(unittest.TestCase):
         for ttl, sec in [("30s",30),("2m",120),("12h",43200),("1d",86400)]:
             self.assertEqual(admin.parse("1100G",ttl), (1100*G,sec))
 
+    def test_pool_ceiling(self):
+        self.assertEqual(admin.parse("1880G","1h"), (1880*G,3600))
+
     def test_invalid(self):
-        for cap,ttl in [("768G","1h"),("1701G","1h"),("900G","0s"),("1T","1m"),
+        for cap,ttl in [("768G","1h"),("1881G","1h"),("900G","0s"),("1T","1m"),
                         ("900G",""),("900G","-1h"),("900G","infinite")]:
             with self.assertRaises(ValueError):
                 admin.parse(cap,ttl)

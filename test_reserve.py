@@ -21,7 +21,7 @@ def snapshot(free=88, amounts=(640,640,640)):
         users[uid] = dict(anon=amount*G, shmem=0, residual_hint=(amount-2)*G)
         groups.append(dict(uid=uid, pgid=uid+100, sid=200, leader_start_ticks=uid,
                            anon=amount*G, shmem=0))
-    return dict(level="emergency" if free<150 else "danger" if free<250 else "warning",
+    return dict(level=metrics.classify(free*G,None),
                 limit=2008*G, local_estimate=free*G, effective_estimate=free*G,
                 anon=(2008-free)*G, shmem=0, uid_stats=users, group_hints=groups,
                 growth_Bps={"1":0}, growth_review=[], shm=dict(level="normal"))
@@ -36,14 +36,38 @@ def verified(target):
 class Reserve(unittest.TestCase):
     def test_580_each_without_growth(self, check):
         r = snapshot(268,(580,580,580))
+        self.assertFalse(evaluate(r,{},()))
+        self.assertEqual(r["decision"]["action"],"observe")
+        check.assert_not_called()
+
+    def test_prealert_and_preconfirmation(self, check):
+        r = snapshot(192,(600,600,616))
+        self.assertFalse(evaluate(r,{},()))
+        self.assertEqual(r["decision"]["action"],"alert")
+        check.assert_not_called()
+        r = snapshot(128,(620,620,640))
         previous = evaluate(r,{},())
-        self.assertEqual(r["decision"]["action"],"hold")
+        self.assertEqual(previous[0].uid,1003)
+        self.assertEqual(r["decision"]["action"],"alert")
+        r = snapshot(127,(620,620,641))
         evaluate(r,{},previous)
         self.assertEqual(r["decision"]["action"],"would_term")
-        self.assertEqual(r["decision"]["reason"],"global_reserve")
+
+    def test_local_tte_override_and_host_only(self, check):
+        for step, expected in ((20,"would_kill"),(19,"alert")):
+            rows = [row(t=i/5, current=(1708-(3-i)*step)*G, file=0,
+                        anon=(1708-(3-i)*step)*G, host_available=10*G,
+                        events={},psi=dict(some=0,full=0)) for i in range(4)]
+            r = dict(snapshot(300,(550,550,608)),**metrics.summarize(rows))
+            self.assertEqual(r["level"],"critical")
+            previous = evaluate(r,{},())
+            evaluate(r,{},previous)
+            self.assertEqual(r["decision"]["action"],expected)
+            if expected=="alert":
+                self.assertNotIn("target",r["decision"])
 
     def test_emergency_tie_and_grants(self, check):
-        r = snapshot()
+        r = snapshot(58,(650,650,650))
         grants = {1001:1100*G,1002:1100*G,1003:1100*G}
         previous = evaluate(r,grants,())
         r["group_hints"].reverse()
@@ -52,13 +76,13 @@ class Reserve(unittest.TestCase):
         self.assertEqual(r["decision"]["target"]["uid"],1001)
 
     def test_grace_boundaries_and_recovery(self, check):
-        for free,grace in ((307,3),(200,3),(199,1),(150,1),(149,0)):
+        for free,grace in ((127,1),(100,1),(64,1),(63,0)):
             r = snapshot(free,(550,600,550))
             previous = evaluate(r,{},())
             evaluate(r,{},previous)
             self.assertEqual(r["decision"]["grace_s"],grace)
             self.assertEqual(r["decision"]["target"]["uid"],1002)
-            r["local_estimate"] = 308*G
+            r["local_estimate"] = 192*G
             self.assertFalse(evaluate(r,{},previous))
             self.assertNotIn("target",r["decision"])
 
@@ -90,7 +114,7 @@ class Reserve(unittest.TestCase):
                 r = snapshot(2008-sum(sizes), sizes)
                 annotate(history, i*0.4, r)
                 previous = evaluate(r,{},previous)
-            self.assertEqual(r["decision"]["action"],"would_kill")
+            self.assertEqual(r["decision"]["action"],"would_term")
             self.assertEqual(r["decision"]["reason"],"global_reserve")
 
     def test_confirmed_leader_stays_pinned(self, check):
@@ -104,9 +128,9 @@ class Reserve(unittest.TestCase):
         self.assertNotIn("target",r["decision"])
 
     def test_writeback_dip_bounded(self, check):
-        rows = [row(t=i/5, current=1808*G, file_dirty=400*G, file=400*G,
-                    anon=1408*G, events={}, psi=dict(some=0,full=0)) for i in range(51)]
+        rows = [row(t=i/5, current=1908*G, file_dirty=400*G, file=400*G,
+                    anon=1508*G, events={}, psi=dict(some=0,full=0)) for i in range(51)]
         self.assertIsNone(metrics.reserve_grace(metrics.summarize(rows[:40])))
-        self.assertEqual(metrics.reserve_grace(metrics.summarize(rows)),3)
-        rows[0]["current"] = 1908*G
+        self.assertEqual(metrics.reserve_grace(metrics.summarize(rows)),1)
+        rows[0]["current"] = 1958*G
         self.assertEqual(metrics.reserve_grace(metrics.summarize(rows[:1])),0)

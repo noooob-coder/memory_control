@@ -167,7 +167,7 @@ def guardian(channel, samples, mode="observe", leader=None):
                     channel.send(proposal or struct.pack("d", tick), socket.MSG_DONTWAIT)
                 except (BlockingIOError, BrokenPipeError, ConnectionResetError):
                     packet["ack_failed"] = True
-            next_scan = tick + (2 if level in ("normal", "attention") and not confirmed else 0.4)
+            next_scan = tick + (2 if level == "normal" and not confirmed else 0.4)
             previous = level
             print(json.dumps(packet), flush=True)
             if seq == samples:

@@ -30,7 +30,7 @@ def parse(limit, ttl):
         raise ValueError("expected e.g. 1100G --ttl 12h")
     size = int(limit[:-1]) * GIB
     if not PERSONAL < size <= POOL:
-        raise ValueError("grant must exceed 768G and not exceed 1700G")
+        raise ValueError(f"grant must exceed {PERSONAL//GIB}G and not exceed {POOL//GIB}G")
     return size, int(ttl[:-1]) * dict(s=1,m=60,h=3600,d=86400)[ttl[-1]]
 
 
