@@ -1,4 +1,4 @@
-"""Memory Guardian V2.1: foreground, observation only. JSON Lines on stdout."""
+"""Memory Guardian V2.1: foreground memory monitoring and opt-in job protection. JSON Lines on stdout."""
 import argparse
 from collections import deque
 import json
@@ -12,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admin
+import executor
 from policy import evaluate
 from metrics import sample, summarize
 from review import annotate, summary
@@ -28,11 +29,12 @@ def prepare_fds():
             print("NOFILE unchanged:", exc, file=sys.stderr)
 
 
-def sampler(channel, samples):
+def sampler(channel, samples, engine=None):
     # Only an emergency with stale UID data may trigger a bounded proc scan.
     channel.setblocking(False)
     rows = deque(maxlen=55)
     last_ack = last_hint = float('-inf')
+    pending = None
     for index in range(1, samples + 1):
         tick = time.monotonic()
         try:
@@ -47,14 +49,24 @@ def sampler(channel, samples):
         except (OSError, KeyError, ValueError, StopIteration) as exc:
             rows.clear()
             reading = dict(level="unknown", error=type(exc).__name__)
+        proposal = None
         while True:
             try:
-                ack = channel.recv(8)
+                ack = channel.recv(65536)
             except BlockingIOError:
                 break
             if not ack:
                 return
-            last_ack, = struct.unpack("d", ack)
+            if len(ack) == 8:
+                last_ack, = struct.unpack("d", ack)
+                proposal = None
+            elif engine is not None:
+                proposal = json.loads(ack)
+                last_ack = proposal["tick"]
+        if engine is not None and pending is None:
+            pending = engine.advance(proposal, reading)
+        if pending is not None:
+            reading["intervention"] = pending
         if (reading["level"] in ("emergency", "critical") and
                 tick - max(last_ack, last_hint) > 1):
             last_hint = tick
@@ -65,6 +77,7 @@ def sampler(channel, samples):
         packet = dict(seq=index, sampled_at=time.time(), tick=tick, **reading)
         try:
             channel.send(json.dumps(packet).encode())
+            pending = None
         except BlockingIOError:
             # No backlog on the sampling side; sequence gaps are reported by the reader.
             pass
@@ -72,12 +85,13 @@ def sampler(channel, samples):
             time.sleep(max(0, tick + 0.2 - time.monotonic()))
 
 
-def guardian(channel, samples, mode="observe"):
+def guardian(channel, samples, mode="observe", leader=None):
     confirmed = ()
     allowed = accounts()
     next_scan = last = 0
     history = deque(maxlen=55)
     previous = None
+    disarmed = False
     while True:
         raw = channel.recv(16384)
         if not raw:
@@ -89,6 +103,10 @@ def guardian(channel, samples, mode="observe"):
         level = packet["level"]
         tick = packet.pop("tick")
         packet.update(mode=mode, dropped=dropped, samples_requested=samples)
+        if leader and "intervention" in packet:
+            event = packet["intervention"]
+            executor.receipt(leader, event)
+            disarmed = event["status"] != "sent" or event["signal"] == "SIGKILL"
         age = time.monotonic() - tick
         if age > 1:
             history.clear()
@@ -102,18 +120,13 @@ def guardian(channel, samples, mode="observe"):
                 return 1
             continue
         if (tick >= next_scan or level != previous or seq == samples or dropped or
-                "sample_gap" in packet or "fallback" in packet):
+                "sample_gap" in packet or "fallback" in packet or "intervention" in packet):
             if "anon" in packet:
                 try:
                     packet.update(report(packet["anon"], allowed))
                     age = time.monotonic() - tick
                     if age > 1:
                         packet.update(stale=True, age_s=round(age, 3))
-                    elif seq < samples and not packet["missed"]:
-                        try:
-                            channel.send(struct.pack("d", tick), socket.MSG_DONTWAIT)
-                        except (BlockingIOError, BrokenPipeError, ConnectionResetError):
-                            pass
                 except OSError as exc:
                     packet["scan_error"] = type(exc).__name__
             annotate(history, tick, packet)
@@ -123,7 +136,15 @@ def guardian(channel, samples, mode="observe"):
                 except admin.ERRORS:
                     confirmed = ()
                     packet["decision"] = dict(action="hold", reason="policy_unavailable")
-            next_scan = tick + (2 if level in ("normal", "attention") else 0.4)
+            if seq < samples and "uid_stats" in packet and not packet["missed"] and not packet.get("stale"):
+                proposal = None
+                if leader and not disarmed:
+                    proposal = executor.request(leader, confirmed, packet, tick)
+                try:
+                    channel.send(proposal or struct.pack("d", tick), socket.MSG_DONTWAIT)
+                except (BlockingIOError, BrokenPipeError, ConnectionResetError):
+                    packet["ack_failed"] = True
+            next_scan = tick + (2 if level in ("normal", "attention") and not confirmed else 0.4)
             previous = level
             print(json.dumps(packet), flush=True)
             if seq == samples:
@@ -137,7 +158,10 @@ def main():
     observe.add_argument("--samples", type=int, default=1, help="number of 200 ms samples")
     dry = commands.add_parser("dry-run", help="simulate policy; never signal")
     dry.add_argument("--samples", type=int, default=1)
-    commands.add_parser("summary", help="summarize one observe JSONL stream from stdin")
+    protect = commands.add_parser("protect", help="allow real signals for one approved job only")
+    protect.add_argument("--leader", type=int, required=True, help="training launcher PID")
+    protect.add_argument("--samples", type=int, required=True)
+    commands.add_parser("summary", help="summarize one JSONL run from stdin")
     grant = commands.add_parser("grant")
     grant.add_argument("user")
     grant.add_argument("limit")
@@ -162,20 +186,34 @@ def main():
     if args.samples < 1:
         parser.error("--samples must be positive")
     prepare_fds()
+    if args.mode == "protect":
+        try:
+            with executor.exclusive():
+                return run(args, executor.enroll(args.leader))
+        except admin.ERRORS + (StopIteration, IndexError) as exc:
+            parser.error(str(exc))
+    return run(args)
+
+
+def run(args, leader=None):
     reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     pid = os.fork()
     if pid == 0:
         reader.close()
         with writer:
+            engine = executor.Executor(leader) if leader else None
             try:
-                sampler(writer, args.samples)
+                sampler(writer, args.samples, engine)
             except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
                 return 1
+            finally:
+                if engine:
+                    engine.close()
         return 0
     writer.close()
     try:
         with reader:
-            status = guardian(reader, args.samples, args.mode)
+            status = guardian(reader, args.samples, args.mode, leader)
     finally:
         _, child = os.waitpid(pid, 0)
     return status or int(child != 0)

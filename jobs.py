@@ -15,6 +15,7 @@ class Member(NamedTuple):
     sid: int
     pgid: int
     name: bytes
+    tty: int = 0
 
 
 def inspect(pid):
@@ -26,11 +27,12 @@ def inspect(pid):
         with open("stat", "rb", opener=opener) as f:
             raw = f.read()
         state, parent, group, session, start = parse_stat(raw)
+        tty = int(raw[raw.rindex(b")")+2:].split()[4])
         name = raw[raw.index(b"(")+1:raw.rindex(b")")]
         with open("status", "rb", opener=opener) as f:
             ids = next(line.split()[1:] for line in f if line.startswith(b"Uid:"))
         uid = int(ids[0]) if len(set(ids)) == 1 else -1
-        return Member(pid, start, parent, uid, session, group, name), state
+        return Member(pid, start, parent, uid, session, group, name, tty), state
     finally:
         os.close(fd)
 

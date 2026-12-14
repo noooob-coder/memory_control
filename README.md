@@ -1,6 +1,6 @@
 # Memory Guardian V2.1
 
-面向共享 Linux 训练容器的主机内存**观察原型**。开发基线：[V2.1.md](V2.1.md)。
+面向共享 Linux 训练容器的主机内存**观察、模拟与单作业保护工具**。开发基线：[V2.1.md](V2.1.md)。
 
 `observe` 在前台有限次采样，输出 JSON Lines；`summary` 只从标准输入读取一次运行的结果。两者均不安装服务、不写业务文件、不发信号、不修改 PAM/cgroup、不操作 GPU 或用户终端。**不是限额执行器，不能保证预留内存或防止 OOM。**
 
@@ -20,7 +20,7 @@
 * 所有容量都是字节，growth_Bps 为字节/秒，时间戳 sampled_at 为 Unix 秒。effective_estimate 只是估计；tte_s 为 null 表示趋势不足，非无限安全。
 * uid_stats 是按进程汇总的 RSS 分项，raw_flag=review 只表示需要核实；residual_hint 是保守估计，**不可当作 PSS**。uid_raw_delta 与 group_hints 也不能证明实际增量来自该用户或同一作业。missed 非零时不计算残差。
 * shm.level 单独报告共享内存容量压力。fallback 为极危且无新鲜用户快照时的快速扫描提示，元组为 RSS 字节、PID、启动时钟刻度。不得将其直接用于发送信号。
-* level=unknown、scan_error、stale、missed 均需要检查。采样缺失不是正常内存余量。生产守护、通知、特批和进程干预均不在本阶段。
+* level=unknown、scan_error、stale、missed 均需要检查。采样缺失不是正常内存余量。`dry-run` 和 `protect` 遇到证据不全时暂停判定。
 
 未采集程序参数、环境变量、文件内容或 GPU 数据。启动时只在观察器自身的硬限制范围内尝试提升 NOFILE 软限制，退出不改变登录会话。测试通过模拟输入复核高压分支，不需要在训练节点上分配大量内存。
 
@@ -41,3 +41,44 @@
 * `levels`、`shm_levels` 是输出记录数，不是持续秒数。另报最小有效余量、共享内存峰值百分比。过期记录不纳入峰值。`event_increases` 只累计可比较快照间 max、oom、oom_kill 的非负增量，不包含首样本前历史，空对象表示没有可比较增量。
 * `uid_peaks` 是每个 UID 原始 RSS（匿名 + 共享）峰值及所在序号、标记和当时的残差估计；`peak_growth_hints` 报同步增长窗口中最高平均原始增长率（字节/秒）。用 seq 回查原始 JSONL，不能据此认定超额或泄漏。
 * 退出码 1 表示未收到计划末条或无有效全局读数，2 表示输入错误。退出码 0 不代表所有扫描完整或无告警。管道运行时建议 Bash 启用 `set -o pipefail`，同时检查观察器退出码。
+
+## 阶段三至六：操作和测试
+
+冻结文档描述原始规划；以下为当前实现范围。阶段一、二的观察与复盘保持独立。运行前请核对分支和当前容器，使用可信的本地代码目录，不从用户可写目录加载模块。
+
+### 只模拟，不发信号
+
+```sh
+set -o pipefail
+/usr/bin/python3 -IBS memguard.py dry-run --samples 3001 | /usr/bin/python3 -IBS memguard.py summary
+```
+
+本轮第五阶段改为约 10 分钟的前台观察，不能替代生产负载覆盖。检查 `reached_end`、`quality`、`decisions`、`event_increases`。模拟器只读管理员额度，不发信号、不发通知、不写审计。查看每条记录的 `decision` 了解理由；`would_term`、`would_kill` 是建议次数，不是作业数。实际投递见 `intervention`，汇总 `interventions` 统计成功发信号的进程次数，不代表已释放内存。
+
+* 640 / 704 GiB 预警。默认 768 GiB 触发复核，特批不消除全局压力判断。用户的原始用量和匿名残差均过线才进入个人候选；静态超限只提示。全局候选要求本地估计余量（未被宿主 MemAvailable 截断）低于 250 GiB、危险或更高、近 1 秒增长代理为正。低宿主余量本身不触发清退。
+* 两条路径都要求容器 anon + shmem 增速达到 32 GiB/分钟的等效速率（短窗启发式，不是测满一分钟），用户最后一次增量为正，至少两段同步增长。UID 增量和目标组增量均需达到容器增量一半，组增量还需达到用户增量的一半和速率门槛。只取唯一候选，且两次扫描成员完全相同；近窗不足两个区间时使用长窗。
+* 仅识别组长为 torchrun、pt_elastic、deepspeed 或 accelerate 的有限进程树；允许的子进程名见 jobs.py。名称不是身份证明。UID、SID、PGID、启动刻度、父子关系、终端和成员均需核对。缺组长、孤儿成员、跨组子进程、未知进程、超过 128 个成员、阻塞或停止态均放弃；Z 排除。普通 Python 单进程、改名进程、分组复杂的训练可能无法覆盖。
+* 无法保证 768 GiB 强制封顶；突发内存耗尽可能比观察窗口更快。共享页重复计数、内核调度延迟、用户态归因和检查与执行间的竞争无法完全消除。
+
+### 管理额度及事件
+
+管理员命令格式（`USER` 替换为受管本地账号）：
+
+```text
+/usr/bin/python3 -IBS memguard.py grant USER 1100G --ttl 12h
+/usr/bin/python3 -IBS memguard.py grants
+/usr/bin/python3 -IBS memguard.py revoke USER
+/usr/bin/python3 -IBS memguard.py events USER
+```
+
+额度范围 (768,1700] GiB；TTL 为正整数加 s/m/h/d，按 UTC Unix 时间到期，下次读取恢复默认。grants 按 UID 显示 [字节数, 到期时间]。UID 重用前必须撤销并处理历史数据。主库位于本地 /var/lib/memory-guardian/admin.db（root 0600），首次写入才建库。额度变化与审计同一事务。授权意图与执行结果分开，只有意图不表示投递成功。用户版本是最近 50 条事件的副本，原子替换，永不作为可信审计源。普通用户只能通过无参数 events 查询自身；需要管理员另行分发可读程序和可遍历的状态目录，不能直接进入 /root。数据库不自动轮转或备份，容器重建后不保证保留。
+
+### 第六阶段：显式授权一个训练组
+
+**真实信号仅限管理员显式启动的 protect。默认不启用。** 用法：`/usr/bin/python3 -IBS memguard.py protect --leader PID --samples N`。仅在核实组长 PID 和作业、确认可接受丢失未保存进度后运行。前台有限次，独占锁 /run/memory-guardian.lock；启动检查容量 2008 GiB、swap 上限为零、受管账号和组边界。每次重新启动都要重新授权。不会按 UID 清场，不会自动改选其他作业。
+
+Guardian 只提交经过审核的提案，先记录意图；Emergency 独占 pidfd，固定全部句柄后重新核实，禁止用数字 PID 兜底。常规 TERM 后，连续获得新鲜批准且超过 3 秒才允许同句柄 KILL；紧急确认可跳过等待。超过 1 秒没有续批会解除待升级状态并关闭句柄。执行失败或成员变化可能只完成部分投递；阻塞任务不重复清退。终端通知为尽力投递，不能代替审计。前台 Ctrl+C 或采样结束即停止后续保护，回到 dry-run；已发送的信号不可撤销。没有安装常驻、自启动、自动恢复、全节点批量授权或 strict。
+
+### 回归
+
+运行上方 unittest discover。测试使用合成指标、临时数据库和独立 PTY。Linux root 集成测试只向测试自行启动的独立会话子进程投递真实信号，包含一次约 3 秒的升级验证；无 root 或 pidfd 时需检查跳过项。不会向正在运行的训练任务发测试信号。真实 checkpoint、NFS 停顿、OOM 不在测试节点上人为制造。
