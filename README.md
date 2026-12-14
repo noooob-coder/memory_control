@@ -77,8 +77,17 @@ set -o pipefail
 
 **真实信号仅限管理员显式启动的 protect。默认不启用。** 用法：`/usr/bin/python3 -IBS memguard.py protect --leader PID --samples N`。仅在核实组长 PID 和作业、确认可接受丢失未保存进度后运行。前台有限次，独占锁 /run/memory-guardian.lock；启动检查容量 2008 GiB、swap 上限为零、受管账号和组边界。每次重新启动都要重新授权。不会按 UID 清场，不会自动改选其他作业。
 
-Guardian 只提交经过审核的提案，先记录意图；Emergency 独占 pidfd，固定全部句柄后重新核实，禁止用数字 PID 兜底。常规 TERM 后，连续获得新鲜批准且超过 3 秒才允许同句柄 KILL；紧急确认可跳过等待。超过 1 秒没有续批会解除待升级状态并关闭句柄。执行失败或成员变化可能只完成部分投递；阻塞任务不重复清退。终端通知为尽力投递，不能代替审计。前台 Ctrl+C 或采样结束即停止后续保护，回到 dry-run；已发送的信号不可撤销。没有安装常驻、自启动、自动恢复、全节点批量授权或 strict。
+Guardian 只提交经过审核的提案，先记录意图；Emergency 独占 pidfd，固定全部句柄后重新核实，禁止用数字 PID 兜底。常规 TERM 后，连续获得新鲜批准且超过 3 秒才允许同句柄 KILL；紧急确认可跳过等待。超过 1 秒没有续批会解除待升级状态并关闭句柄。执行失败或成员变化可能只完成部分投递；阻塞任务不重复清退。终端通知为尽力投递，不能代替审计。前台 Ctrl+C 或采样结束即停止后续保护，回到 dry-run；已发送的信号不可撤销。protect 不提供常驻、自启动、自动恢复、全节点批量授权或 strict。
 
 ### 回归
 
 运行上方 unittest discover。测试使用合成指标、临时数据库和独立 PTY。Linux root 集成测试只向测试自行启动的独立会话子进程投递真实信号，包含一次约 3 秒的升级验证；无 root 或 pidfd 时需检查跳过项。不会向正在运行的训练任务发测试信号。真实 checkpoint、NFS 停顿、OOM 不在测试节点上人为制造。
+
+## H200 容器内常驻部署（仅模拟）
+
+安装布局：/opt/memory-guardian/releases/版本号 为 root 所有的应用副本，/opt/memory-guardian/current 指向当前版本。/usr/local/bin/memguard 用 /usr/bin/python3 -IBS 启动前台 CLI；/usr/local/bin/memguardctl 仅限 root，运行 service.py。管理程序没有开启真实信号的选项。与前台 protect 分开，**不是自动查杀服务**。
+
+* 启动：`memguardctl start`，约 2 秒后用 `memguardctl status` 查看状态、采样序号、活跃账号数、判定和重启次数。重复启动不会创建第二套采集器。
+* 停用或回滚到未启用状态：`memguardctl stop`。等待完成，再检查 status 输出 stopped（退出码 1）。保留日志和版本目录。切换已核验的版本前先停用，切换 current 后手动启动。
+* 守护进程仅在本容器存活期间有效。它会在 dry-run 子进程退出或 15 秒无输出时重启采集，重试退避 1～30 秒；每 432001 次样本正常换一轮。自身崩溃、容器重启或重建不自动恢复，须由管理员或平台重新启动/部署。
+* 日志 /var/log/memory-guardian/samples.jsonl 仅 root 可读，32 MiB 一份，保留 4 个历史文件和当前文件。可能跨多轮或只含部分运行，不能直接当作完整单次输入传给 summary。运行状态和独占锁在 /run/memory-guardian/。不把采样记录或密钥提交到仓库。
