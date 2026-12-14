@@ -11,6 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admin
 from policy import evaluate
 from metrics import sample, summarize
 from review import annotate, summary
@@ -117,7 +118,11 @@ def guardian(channel, samples, mode="observe"):
                     packet["scan_error"] = type(exc).__name__
             annotate(history, tick, packet)
             if mode != "observe":
-                confirmed = evaluate(packet, {}, confirmed)
+                try:
+                    confirmed = evaluate(packet, admin.limits(), confirmed)
+                except admin.ERRORS:
+                    confirmed = ()
+                    packet["decision"] = dict(action="hold", reason="policy_unavailable")
             next_scan = tick + (2 if level in ("normal", "attention") else 0.4)
             previous = level
             print(json.dumps(packet), flush=True)
@@ -133,7 +138,20 @@ def main():
     dry = commands.add_parser("dry-run", help="simulate policy; never signal")
     dry.add_argument("--samples", type=int, default=1)
     commands.add_parser("summary", help="summarize one observe JSONL stream from stdin")
+    grant = commands.add_parser("grant")
+    grant.add_argument("user")
+    grant.add_argument("limit")
+    grant.add_argument("--ttl", required=True)
+    commands.add_parser("grants")
+    commands.add_parser("revoke").add_argument("user")
+    commands.add_parser("events").add_argument("user", nargs="?")
     args = parser.parse_args()
+    if args.mode in ("grant", "grants", "revoke", "events"):
+        try:
+            print(json.dumps(admin.command(args)))
+        except admin.ERRORS as exc:
+            parser.error(str(exc))
+        return 0
     if args.mode == "summary":
         try:
             result = summary(sys.stdin)
