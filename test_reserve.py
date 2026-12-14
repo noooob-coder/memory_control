@@ -40,31 +40,19 @@ class Reserve(unittest.TestCase):
         self.assertEqual(r["decision"]["action"],"observe")
         check.assert_not_called()
 
-    def test_prealert_and_preconfirmation(self, check):
-        r = snapshot(192,(600,600,616))
+    def test_no_job_scan_before_reserve_breach(self, check):
+        for free in (192,160,128):
+            r = snapshot(free,(600,600,616))
+            self.assertFalse(evaluate(r,{},()))
+            self.assertEqual(r["decision"]["action"],"alert")
+        check.assert_not_called()
+
+    def test_host_only_or_tte_does_not_trigger(self, check):
+        r = dict(snapshot(300,(550,550,608)), level="critical", local_tte_s=1,
+                 effective_estimate=10*G)
         self.assertFalse(evaluate(r,{},()))
         self.assertEqual(r["decision"]["action"],"alert")
         check.assert_not_called()
-        r = snapshot(128,(620,620,640))
-        previous = evaluate(r,{},())
-        self.assertEqual(previous[0].uid,1003)
-        self.assertEqual(r["decision"]["action"],"alert")
-        r = snapshot(127,(620,620,641))
-        evaluate(r,{},previous)
-        self.assertEqual(r["decision"]["action"],"would_term")
-
-    def test_local_tte_override_and_host_only(self, check):
-        for step, expected in ((20,"would_kill"),(19,"alert")):
-            rows = [row(t=i/5, current=(1708-(3-i)*step)*G, file=0,
-                        anon=(1708-(3-i)*step)*G, host_available=10*G,
-                        events={},psi=dict(some=0,full=0)) for i in range(4)]
-            r = dict(snapshot(300,(550,550,608)),**metrics.summarize(rows))
-            self.assertEqual(r["level"],"critical")
-            previous = evaluate(r,{},())
-            evaluate(r,{},previous)
-            self.assertEqual(r["decision"]["action"],expected)
-            if expected=="alert":
-                self.assertNotIn("target",r["decision"])
 
     def test_emergency_tie_and_grants(self, check):
         r = snapshot(58,(650,650,650))
@@ -75,12 +63,11 @@ class Reserve(unittest.TestCase):
         self.assertEqual(r["decision"]["action"],"would_kill")
         self.assertEqual(r["decision"]["target"]["uid"],1001)
 
-    def test_grace_boundaries_and_recovery(self, check):
-        for free,grace in ((127,1),(100,1),(64,1),(63,0)):
+    def test_direct_kill_boundaries_and_recovery(self, check):
+        for free in (127,100,64,63):
             r = snapshot(free,(550,600,550))
             previous = evaluate(r,{},())
-            evaluate(r,{},previous)
-            self.assertEqual(r["decision"]["grace_s"],grace)
+            self.assertEqual(r["decision"]["action"],"would_kill")
             self.assertEqual(r["decision"]["target"]["uid"],1002)
             r["local_estimate"] = 192*G
             self.assertFalse(evaluate(r,{},previous))
@@ -114,7 +101,7 @@ class Reserve(unittest.TestCase):
                 r = snapshot(2008-sum(sizes), sizes)
                 annotate(history, i*0.4, r)
                 previous = evaluate(r,{},previous)
-            self.assertEqual(r["decision"]["action"],"would_term")
+            self.assertEqual(r["decision"]["action"],"would_kill")
             self.assertEqual(r["decision"]["reason"],"global_reserve")
 
     def test_confirmed_leader_stays_pinned(self, check):
@@ -127,10 +114,10 @@ class Reserve(unittest.TestCase):
         self.assertFalse(evaluate(r,{},first,active=active))
         self.assertNotIn("target",r["decision"])
 
-    def test_writeback_dip_bounded(self, check):
-        rows = [row(t=i/5, current=1908*G, file_dirty=400*G, file=400*G,
-                    anon=1508*G, events={}, psi=dict(some=0,full=0)) for i in range(51)]
-        self.assertIsNone(metrics.reserve_grace(metrics.summarize(rows[:40])))
-        self.assertEqual(metrics.reserve_grace(metrics.summarize(rows)),1)
-        rows[0]["current"] = 1958*G
-        self.assertEqual(metrics.reserve_grace(metrics.summarize(rows[:1])),0)
+    def test_writeback_does_not_delay_breach(self, check):
+        m = row(current=1908*G, file_dirty=400*G, file=400*G,
+                anon=1508*G, events={}, psi=dict(some=0,full=0))
+        r = dict(snapshot(100,(500,500,508)),**metrics.summarize([m]))
+        previous = evaluate(r,{},())
+        evaluate(r,{},previous)
+        self.assertEqual(r["decision"]["action"],"would_kill")

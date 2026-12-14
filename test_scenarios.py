@@ -68,24 +68,24 @@ def replay(kind, grant=None):
 
 class Scenarios(unittest.TestCase):
     def test_danger_and_urgent(self):
-        for kind,action in [("danger","would_term"),("urgent","would_kill")]:
-            result = replay(kind)
-            self.assertTrue(result["reached_end"])
-            self.assertGreater(result["decisions"][action],0)
+        self.assertEqual(replay("danger")["decisions"]["would_kill"],0)
+        result = replay("urgent")
+        self.assertTrue(result["reached_end"])
+        self.assertGreater(result["decisions"]["would_kill"],0)
 
     def test_grant_and_default_limit(self):
-        self.assertGreater(replay("personal")["decisions"]["would_term"],0)
-        self.assertEqual(replay("personal",{1001:1000*G})["decisions"]["would_term"],0)
+        self.assertGreater(replay("personal")["decisions"]["would_kill"],0)
+        self.assertEqual(replay("personal",{1001:1000*G})["decisions"]["would_kill"],0)
 
     def test_personal_limit_without_growth_or_pressure(self):
         for kind in ("steady", "falling"):
             with self.subTest(kind=kind):
                 result = replay(kind)
                 self.assertEqual(result["levels"]["normal"],21)
-                self.assertGreater(result["decisions"]["would_term"],0)
-                self.assertEqual(result["decisions"]["would_kill"],0)
-        self.assertEqual(replay("steady",{1001:900*G})["decisions"]["would_term"],0)
-        self.assertEqual(replay("unconfirmed")["decisions"]["would_term"],0)
+                self.assertGreater(result["decisions"]["would_kill"],0)
+                self.assertEqual(result["decisions"]["would_term"],0)
+        self.assertEqual(replay("steady",{1001:900*G})["decisions"]["would_kill"],0)
+        self.assertEqual(replay("unconfirmed")["decisions"]["would_kill"],0)
         self.assertGreater(replay("recovered")["decisions"]["alert"],0)
 
     def test_no_false_candidates(self):

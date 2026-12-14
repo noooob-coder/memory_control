@@ -30,8 +30,9 @@ def reading(level="danger"):
 
 def proposal(group, now, urgent=False):
     row = dict(seq=101, level="emergency" if urgent else "danger",
-               effective_estimate=100*GIB, decision=dict(reason="local_pressure",
-               action="would_kill" if urgent else "would_term"))
+               effective_estimate=100*GIB, local_estimate=100*GIB,
+               decision=dict(reason="global_reserve", action="would_kill",
+                             group_raw=800*GIB, reserve_target=128*GIB, grace_s=0))
     return json.loads(ex.request(group[0], group, row, now))
 
 
@@ -65,44 +66,35 @@ class Engine(unittest.TestCase):
 
     def test_reserve_rechecks_before_kill(self):
         self.assertIsNone(self.reserve(10,128))
-        self.assertIsNone(self.reserve(10,64,True))
         self.open.assert_not_called()
-        self.assertEqual(self.reserve(10,127)["signal"],"SIGTERM")
-        self.assertIsNone(self.reserve(10.6,100))
-        self.assertIsNone(self.reserve(11,128))
+        self.assertEqual(self.reserve(10,127)["signal"],"SIGKILL")
         self.assertEqual(self.send.call_count,2)
 
-    def test_reserve_shortens_deadline(self):
-        self.assertEqual(self.reserve(10,100)["signal"],"SIGTERM")
-        self.assertIsNone(self.reserve(10.6,70))
-        self.assertEqual(self.reserve(10.8,63,True)["signal"],"SIGKILL")
-        self.assertEqual(self.open.call_count,2)
+    def test_personal_immediate_and_recheck(self):
+        msg = proposal(self.group,10)
+        msg["info"].update(reason="personal_limit",limit=768*GIB,residual_hint=768*GIB)
+        current = dict(reading("normal"),local_estimate=700*GIB,anon=767*GIB)
+        self.assertIsNone(self.engine.advance(msg,current))
+        self.open.assert_not_called()
+        current["anon"] = 800*GIB
+        self.assertEqual(self.engine.advance(msg,current)["signal"],"SIGKILL")
+        self.assertEqual(self.send.call_args_list,[call(fd,signal.SIGKILL) for fd in (801,800)])
+        self.assertEqual(self.close.call_count,2)
+        self.assertIsNone(self.engine.advance(msg,current))
 
-    def test_reserve_grace_one_second(self):
-        self.assertEqual(self.reserve(10,88)["signal"],"SIGTERM")
-        self.assertIsNone(self.reserve(10.99,88))
-        self.assertEqual(self.reserve(11,88)["signal"],"SIGKILL")
+    def test_no_legacy_proposals(self):
+        msg = proposal(self.group,10)
+        self.assertIsNone(self.engine.advance(dict(msg,action="would_term"),reading()))
+        for reason in ("personal_growth","local_pressure","unknown"):
+            msg["info"]["reason"] = reason
+            self.assertIsNone(self.engine.advance(msg,reading("critical")))
+        self.open.assert_not_called()
 
     def test_recheck_local_tte_above_reserve(self):
         msg = proposal(self.group,10,True)
-        msg["info"]["reason"] = "global_reserve"
-        current = dict(reading("critical"), local_estimate=300*GIB,
-                       effective_estimate=20*GIB, local_tte_s=3.1)
+        current = dict(reading("critical"),local_estimate=300*GIB,local_tte_s=1)
         self.assertIsNone(self.engine.advance(msg,current))
         self.open.assert_not_called()
-        current["local_tte_s"] = 3
-        self.assertEqual(self.engine.advance(msg,current)["signal"],"SIGKILL")
-
-    def test_deadline_reuses_handles(self):
-        self.assertEqual(self.step(10)["sent"], 2)
-        for t in (10.8, 11.6, 12.4, 12.999):
-            self.assertIsNone(self.step(t))
-        self.assertEqual(self.step(13)["signal"], "SIGKILL")
-        self.assertEqual(self.open.call_count, 2)
-        self.assertEqual(self.send.call_args_list, [call(fd,sig) for sig in
-                         (signal.SIGTERM,signal.SIGKILL) for fd in (800,801)])
-        self.assertEqual(self.close.call_args_list, [call(800),call(801)])
-        self.assertIsNone(self.step(13.1,True))
 
     def test_auto_disarms_and_rechecks_next_job(self):
         engine = ex.AutoExecutor()
@@ -130,29 +122,14 @@ class Engine(unittest.TestCase):
         self.send.assert_not_called()
         self.open.assert_not_called()
 
-    def test_auto_renewal_and_expiry(self):
-        engine = ex.AutoExecutor()
-        self.addCleanup(engine.close)
-        self.assertEqual(engine.advance(proposal(self.group,10),reading())["signal"],"SIGTERM")
-        self.clock.return_value=12
-        self.assertIsNone(engine.advance(proposal(self.group,12,True),reading("critical")))
-        self.assertEqual(self.send.call_count,2)
+    def test_signal_once_and_close(self):
+        self.assertEqual(self.step(10)["signal"],"SIGKILL")
+        self.assertIsNone(self.step(10.2,True))
+        self.assertTrue(self.engine.finished)
         self.assertEqual(self.close.call_count,2)
 
-    def test_immediate_upgrade(self):
-        self.step(10)
-        self.assertEqual(self.step(10.2, True)["signal"], "SIGKILL")
-        self.assertEqual(self.open.call_count, 2)
-
-    def test_confirmation_timeout_disarms(self):
-        self.step(10)
-        self.assertIsNone(self.step(11.1, True))
-        self.assertTrue(self.engine.finished)
-        self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(self.close.call_count, 2)
-
     def test_stale_recovered_pressure_capacity_and_gap(self):
-        for state in (reading("normal"),reading("unknown"),dict(reading(),limit=999),
+        for state in (dict(reading("normal"),local_estimate=300*GIB),reading("unknown"),dict(reading(),limit=999),
                       dict(reading(),local_estimate=500*GIB),
                       dict(reading(),sample_gap=True)):
             self.assertIsNone(self.engine.advance(proposal(self.group,10), state))
@@ -161,7 +138,7 @@ class Engine(unittest.TestCase):
         self.assertIsNone(self.engine.advance(stale, reading()))
         row = dict(decision=dict(action="would_term"))
         self.assertIsNone(ex.request(LEADER,self.group,row,8))
-        self.assertIsNone(self.engine.advance(proposal(self.group,10,True), reading()))
+        self.assertIsNone(self.engine.advance(proposal(self.group,10,True), dict(reading(),local_estimate=128*GIB)))
         self.open.assert_not_called()
         self.send.assert_not_called()
 
@@ -236,27 +213,32 @@ class Engine(unittest.TestCase):
                 ex.receipt(LEADER,result)
                 notify.assert_called_once_with(LEADER.uid, LEADER.tty, LEADER.pid)
 
-    def test_attention_accelerates_uid_scans_without_signals(self):
+    def test_quiet_auto_sums_every_uid_without_job_or_growth_scan(self):
         chan = Mock()
-        chan.recv.side_effect = [json.dumps(dict(anon=5, shmem=0, tick=10+i/5, seq=i+1,
-            level="attention", effective_estimate=220*GIB, local_estimate=220*GIB,
-            growth_Bps={"1":0})) for i in range(6)]
-        self.clock.side_effect = [t for i in range(6) for t in (10+i/5,10+i/5)]
-        report = dict(uid_stats={},missed=0,group_hints=[],shm=dict(level="normal"))
+        chan.recv.side_effect = [json.dumps(dict(anon=5,shmem=0,tick=10,seq=i,level="normal",
+            limit=2008*GIB,local_estimate=1600*GIB)) for i in (1,2)]
+        report = dict(uid_stats={7:dict(anon=2,shmem=0,residual_hint=0),
+                                 1001:dict(anon=3,shmem=0,residual_hint=0)},
+                      missed=0,group_hints=[])
         with patch.object(memguard,"report",return_value=report) as scan, \
-             patch.object(admin,"limits",return_value={}), patch("sys.stdout",new_callable=io.StringIO):
-            self.assertEqual(memguard.guardian(chan,6,"auto"),0)
-            self.assertGreater(scan.call_count,2)
-            self.assertTrue(all(len(c.args[0]) == 8 for c in chan.send.call_args_list))
-        self.audit.assert_not_called()
+             patch.object(memguard,"annotate") as trends, patch.object(admin,"limits") as db, \
+             patch("sys.stdout",new_callable=io.StringIO) as out:
+            self.assertEqual(memguard.guardian(chan,2,"auto"),0)
+            self.assertEqual(scan.call_count,2)
+            self.assertTrue(all(not c.kwargs["details"] for c in scan.call_args_list))
+            trends.assert_not_called()
+            db.assert_not_called()
+            self.members.assert_not_called()
+            self.assertEqual(set(json.loads(out.getvalue().splitlines()[0])["uid_stats"]),{"7","1001"})
 
     def test_guardian_authorization_only_for_matching_leader(self):
         for leader, expected in [(LEADER,True),(LEADER._replace(start=11),False),(None,False)]:
             chan = Mock()
             chan.recv.side_effect = [json.dumps(dict(anon=5, shmem=0, tick=10, seq=i,
-                level="danger", effective_estimate=100*GIB)) for i in (1,2)]
+                level="danger",local_estimate=100*GIB, effective_estimate=100*GIB)) for i in (1,2)]
             def verified(packet, limits, prior):
-                packet["decision"] = dict(action="would_term",reason="local_pressure")
+                packet["decision"] = dict(action="would_kill",reason="global_reserve",
+                                          reserve_target=128*GIB,group_raw=1,grace_s=0)
                 return self.group
             with patch.object(memguard, "evaluate",side_effect=verified), \
                  patch.object(memguard, "accounts",return_value={1001}), \
@@ -264,10 +246,9 @@ class Engine(unittest.TestCase):
                  patch.object(admin, "limits",return_value={}), patch("sys.stdout",new_callable=io.StringIO):
                 mode = "protect" if leader else "dry-run"
                 self.assertEqual(memguard.guardian(chan,2,mode,leader),0)
-                msg = chan.send.call_args.args[0]
-                self.assertEqual(len(msg)>8,expected)
+                self.assertEqual(chan.send.called,expected)
                 if expected:
-                    self.assertEqual(json.loads(msg)["info"]["pgid"],LEADER.pid)
+                    self.assertEqual(json.loads(chan.send.call_args.args[0])["info"]["pgid"],LEADER.pid)
         self.send.assert_not_called()
 
     def test_nonprotect_never_acts_on_proposal(self):
@@ -330,11 +311,11 @@ class Isolated(unittest.TestCase):
         self.addCleanup(engine.close)
         return p,engine
 
-    def test_real_term(self):
+    def test_real_direct_kill_without_signal_handler(self):
         p,engine = self.child(False)
         event = engine.advance(proposal((engine.leader,),time.monotonic()),reading())
         self.assertEqual(event["sent"],1)
-        self.assertEqual(p.wait(timeout=2),-signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
         engine.close()
         self.assertFalse(engine.fds)
 
@@ -345,31 +326,16 @@ class Isolated(unittest.TestCase):
         self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
         self.assertFalse(engine.fds)
 
-    def test_real_three_second_upgrade(self):
-        p,engine = self.child(True)
-        def renew():
-            return engine.advance(proposal((engine.leader,),time.monotonic()),reading())
-        self.assertEqual(renew()["signal"],"SIGTERM")
-        pinned = engine.fds[engine.leader]
-        result = None
-        while time.monotonic() <= engine.deadline + 1:
-            self.assertIsNone(p.poll())
-            self.assertEqual(engine.fds[engine.leader],pinned)
-            time.sleep(0.25)
-            result = renew()
-            if result:
-                break
-        self.assertIsNotNone(result)
-        self.assertGreaterEqual(time.monotonic(),engine.deadline)
-        self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
-        self.assertFalse(engine.fds)
-        with self.assertRaises(OSError):
-            os.fstat(pinned)
+    def test_real_no_signal_above_threshold(self):
+        p,engine = self.child(False)
+        msg = proposal((engine.leader,),time.monotonic())
+        self.assertIsNone(engine.advance(msg,dict(reading(),local_estimate=128*GIB)))
+        self.assertIsNone(p.poll())
 
     def test_auto_socket_policy_and_real_child_only(self):
         self.run_auto_child(False)
 
-    def test_real_quota_term_led_upgrade_no_pressure(self):
+    def test_real_quota_immediate_no_pressure(self):
         self.run_auto_child(True)
 
     def test_real_static_reserve_while_individual_under_limit(self):
@@ -395,7 +361,7 @@ class Isolated(unittest.TestCase):
                         file=0,file_dirty=0,file_writeback=0,active_file=0,inactive_file=0,
                         kernel_stack=0,pagetables=0,sock=0,slab_unreclaimable=0,
                         events={},psi=dict(some=0,full=0))
-        def report(total, allowed):
+        def report(total, allowed, **kwargs):
             self.assertIn(m.uid,allowed)
             raw = 800*GIB if quota else total-1500*GIB
             return dict(uid_stats={m.uid:dict(anon=raw,shmem=0,residual_hint=raw)},
@@ -408,20 +374,19 @@ class Isolated(unittest.TestCase):
              patch("sys.stdout",new_callable=io.StringIO) as out, \
              ThreadPoolExecutor(1) as pool, a,b:
             b.settimeout(6)
-            count = 30 if quota else 23
+            count = 6
             future = pool.submit(memguard.sampler,a,count,engine)
             self.assertEqual(memguard.guardian(b,count,"auto"),0)
             future.result(timeout=5)
         self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
         events = [json.loads(x)["intervention"] for x in out.getvalue().splitlines()
                   if '"intervention"' in x]
+        self.assertEqual([e["signal"] for e in events],["SIGKILL"])
+        self.assertEqual(events[0]["seq"],1)
+        self.assertEqual(events[0]["reason"],"personal_limit" if quota else "global_reserve")
+        self.assertEqual((events[0]["pgid"],events[0]["sent"]),(p.pid,1))
         if quota:
-            self.assertEqual([e["signal"] for e in events],["SIGTERM","SIGKILL"])
-            self.assertTrue(all(e["reason"]=="personal_limit" and e["level"]=="normal"
-                                and e["limit"]==768*GIB for e in events))
+            self.assertEqual(events[0]["limit"],768*GIB)
         if reserve:
-            self.assertEqual([e["signal"] for e in events],["SIGTERM","SIGKILL"])
-            self.assertTrue(all(e["reason"]=="global_reserve" and e["grace_s"]==1
-                                and e["group_raw"]<768*GIB for e in events))
-        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)]*(2 if quota or reserve else 1))
+            self.assertLess(events[0]["group_raw"],768*GIB)
         self.assertEqual(admin.events(m.uid)[0]["kind"],"result")

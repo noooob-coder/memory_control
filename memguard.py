@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import select
 import socket
 import struct
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admin
 import executor
 from policy import evaluate
-from metrics import sample, summarize
+from metrics import PERSONAL, reserve_breached, sample, summarize
 from review import annotate, summary
 from users import accounts, quick_hints, report
 
@@ -29,10 +30,12 @@ def prepare_fds():
             print("NOFILE unchanged:", exc, file=sys.stderr)
 
 
-def sampler(channel, samples, engine=None):
+def sampler(channel, samples, engine=None, diagnostics=None):
+    if diagnostics is None:
+        diagnostics = engine is None
     # Only an emergency with stale UID data may trigger a bounded proc scan.
     channel.setblocking(False)
-    rows = deque(maxlen=55)
+    rows = deque(maxlen=55 if diagnostics else 2)
     last_ack = last_hint = float('-inf')
     pending = None
     for index in range(1, samples + 1):
@@ -43,7 +46,7 @@ def sampler(channel, samples, engine=None):
             if gap:
                 rows.clear()
             rows.append(m)
-            reading = summarize(rows)
+            reading = summarize(rows, diagnostics=diagnostics)
             if gap:
                 reading["sample_gap"] = True
         except (OSError, KeyError, ValueError, StopIteration) as exc:
@@ -67,7 +70,7 @@ def sampler(channel, samples, engine=None):
             pending = engine.advance(proposal, reading)
         if pending is not None:
             reading["intervention"] = pending
-        if (reading["level"] in ("emergency", "critical") and
+        if (diagnostics and reading["level"] in ("emergency", "critical") and
                 tick - max(last_ack, last_hint) > 1):
             last_hint = tick
             try:
@@ -82,7 +85,12 @@ def sampler(channel, samples, engine=None):
             # No backlog on the sampling side; sequence gaps are reported by the reader.
             pass
         if index < samples:
-            time.sleep(max(0, tick + 0.2 - time.monotonic()))
+            delay = max(0, tick + 0.2 - time.monotonic())
+            if engine is None:
+                time.sleep(delay)
+            else:
+                # Only actionable proposals wake the executor for an immediate fresh sample.
+                select.select([channel], [], [], delay)
 
 
 def guardian(channel, samples, mode="observe", leader=None):
@@ -109,7 +117,7 @@ def guardian(channel, samples, mode="observe", leader=None):
         if leader and "intervention" in packet:
             event = packet["intervention"]
             executor.receipt(leader, event)
-            disarmed = event["status"] != "sent" or event["signal"] == "SIGKILL"
+            disarmed = True
         if auto and leader and (disarmed or tick - last_request > 1):
             retired.add(executor.key(leader))
             leader = None
@@ -134,27 +142,36 @@ def guardian(channel, samples, mode="observe", leader=None):
                 "sample_gap" in packet or "fallback" in packet or "intervention" in packet):
             if "anon" in packet:
                 try:
-                    packet.update(report(packet["anon"], allowed))
+                    diagnostics = mode == "observe"
+                    details = diagnostics or reserve_breached(packet)
+                    stats = report(packet["anon"], allowed, details=details, diagnostics=diagnostics)
+                    if not details and any((u["residual_hint"] or 0) >= PERSONAL
+                                           for u in stats["uid_stats"].values()):
+                        stats = report(packet["anon"], allowed, details=True, diagnostics=False)
+                    packet.update(stats)
                     age = time.monotonic() - tick
                     if age > 1:
                         packet.update(stale=True, age_s=round(age, 3))
                 except OSError as exc:
                     packet["scan_error"] = type(exc).__name__
-            annotate(history, tick, packet)
-            if mode != "observe":
+            if mode == "observe":
+                annotate(history, tick, packet)
+            else:
                 try:
+                    limits = admin.limits() if any((u.get("residual_hint") or 0) >= PERSONAL
+                                                   for u in packet.get("uid_stats",{}).values()) else {}
                     if auto:
                         active = executor.key(leader) if leader else None
-                        confirmed = evaluate(packet, admin.limits(), confirmed, retired, active)
+                        confirmed = evaluate(packet, limits, confirmed, retired, active)
                     else:
-                        confirmed = evaluate(packet, admin.limits(), confirmed)
+                        confirmed = evaluate(packet, limits, confirmed)
                 except admin.ERRORS:
                     confirmed = ()
                     packet["decision"] = dict(action="hold", reason="policy_unavailable")
             if seq < samples and "uid_stats" in packet and not packet["missed"] and not packet.get("stale"):
                 proposal = None
                 if (auto and not leader and confirmed and tick >= resume_at and
-                        packet["decision"]["action"] in ("would_term", "would_kill") and
+                        packet["decision"]["action"] == "would_kill" and
                         executor.key(confirmed[0]) not in retired):
                     leader = confirmed[0]
                 if leader and not disarmed:
@@ -164,7 +181,8 @@ def guardian(channel, samples, mode="observe", leader=None):
                     elif auto and not last_request:
                         leader = None
                 try:
-                    channel.send(proposal or struct.pack("d", tick), socket.MSG_DONTWAIT)
+                    if proposal or mode == "observe":
+                        channel.send(proposal or struct.pack("d", tick), socket.MSG_DONTWAIT)
                 except (BlockingIOError, BrokenPipeError, ConnectionResetError):
                     packet["ack_failed"] = True
             next_scan = tick + (2 if level == "normal" and not confirmed else 0.4)
@@ -233,7 +251,7 @@ def run(args, leader=None):
             if args.mode == "auto":
                 engine = executor.AutoExecutor()
             try:
-                sampler(writer, args.samples, engine)
+                sampler(writer, args.samples, engine, diagnostics=args.mode == "observe")
             except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
                 return 1
             finally:

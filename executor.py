@@ -9,8 +9,7 @@ import time
 
 import admin
 import jobs
-from metrics import CG, EARLY, GIB, local_urgent, reserve_grace
-from policy import PRESSURE
+from metrics import CG, GIB, PERSONAL, reserve_breached
 from users import accounts
 
 LOCK = "/run/memory-guardian.lock"
@@ -55,7 +54,7 @@ def request(leader, group, packet, tick):
     """Guardian audits intent before handing a fresh proposal to the sampler."""
     decision = packet["decision"]
     if (not group or group[0] != leader or leader.uid not in accounts() or leader.pid <= 1
-            or decision["action"] not in ("would_term","would_kill")):
+            or decision["action"] != "would_kill" or decision["reason"] not in ("global_reserve","personal_limit")):
         return None
     if time.monotonic() - tick > 1:
         return None
@@ -65,9 +64,9 @@ def request(leader, group, packet, tick):
     if decision["reason"] == "personal_limit":
         info.update(limit=decision["limit"], residual_hint=decision["residual_hint"])
     if decision["reason"] == "global_reserve":
-        info.update(local_estimate=packet["local_estimate"], local_tte_s=packet.get("local_tte_s"),
+        info.update(local_estimate=packet["local_estimate"],
                     reserve_target=decision["reserve_target"],
-                    group_raw=decision["group_raw"], grace_s=decision["grace_s"])
+                    group_raw=decision["group_raw"])
     admin.record(leader.uid, "intent", **info)
     return json.dumps(dict(tick=tick, info=info, action=decision["action"],
                            members=[[*m[:6], m.name.decode("ascii"), m.tty] for m in group])).encode()
@@ -93,9 +92,6 @@ class Executor:
     def __init__(self, leader):
         self.leader = leader
         self.fds = {}
-        self.deadline = None
-        self.term_at = None
-        self.last_approval = None
         self.finished = False
 
     def close(self):
@@ -105,56 +101,38 @@ class Executor:
         self.fds.clear()
 
     def advance(self, message, reading):
-        """Never wait for a deadline. An upgrade needs a fresh verified proposal."""
-        now = time.monotonic()
-        if self.deadline is not None and now - self.last_approval > 1:
-            self.finished = True
-            self.close()
-        if self.finished or not message:
+        if self.finished or not message or message["action"] != "would_kill":
+            return None
+        if (not 0 <= time.monotonic() - message["tick"] <= 1 or reading.get("sample_gap")
+                or reading["level"] == "unknown" or reading["limit"] != 2008*GIB):
             return None
         info = message["info"]
-        urgent = message["action"] == "would_kill"
-        reserve = info["reason"] == "global_reserve"
-        grace = reserve_grace(reading) if reserve else 3
-        if (message["action"] not in ("would_kill", "would_term")
-                or info["reason"] not in ("personal_limit", "personal_growth", "local_pressure", "global_reserve")
-                or grace is None or (reserve and urgent and grace != 0)
-                or (info["reason"] == "personal_limit" and
-                    (urgent or info["residual_hint"] < info["limit"] or reading.get("anon",0) < info["limit"]))
-                or not 0 <= now - message["tick"] <= 1 or reading.get("sample_gap")
-                or reading["level"] == "unknown" or reading["limit"] != 2008*GIB
-                or (info["reason"] == "local_pressure" and (reading["level"] not in PRESSURE
-                    or reading["local_estimate"] >= EARLY))
-                or (urgent and not reserve and (info["reason"] != "local_pressure"
-                    or not local_urgent(reading)))):
+        if info["reason"] == "global_reserve":
+            if not reserve_breached(reading):
+                return None
+        elif info["reason"] == "personal_limit":
+            if not PERSONAL <= info["limit"] <= min(info["residual_hint"],reading.get("anon",0)):
+                return None
+        else:
             return None
         group = tuple(map(decode, message["members"]))
         if not group or group[0] != self.leader or len(group) > 128:
             return None
-        if self.deadline is not None and tuple(self.fds) != group:
-            self.finished = True
-            self.close()
-            return None
-        self.last_approval = now
-        if self.term_at is not None:
-            self.deadline = self.term_at + grace
-        if self.deadline is not None and now < self.deadline and not urgent:
-            return None
-        sig = signal.SIGKILL if urgent or self.deadline is not None else signal.SIGTERM
+        sig = signal.SIGKILL
         result = dict(info, signal=sig.name, sent=0, status="blocked")
         try:
-            if not self.fds:
-                for m in group:
-                    if (m.pid <= 1 or m.uid <= 0 or m.uid != self.leader.uid or
-                            m in self.fds or m.pgid != self.leader.pid):
-                        raise ValueError("unsafe member")
-                    self.fds[m] = os.pidfd_open(m.pid)
+            for m in group:
+                if (m.pid <= 1 or m.uid <= 0 or m.uid != self.leader.uid or
+                        m in self.fds or m.pgid != self.leader.pid):
+                    raise ValueError("unsafe member")
+                self.fds[m] = os.pidfd_open(m.pid)
             # Re-scan only after pinning all PIDs. A changed tree disarms this run.
             if tuple(self.fds) != group or jobs.members(identity(self.leader)) != group:
                 raise ValueError("job changed")
             if time.monotonic() - message["tick"] > 1:
                 raise ValueError("expired")
-            for m, fd in self.fds.items():
+            # Keep the launcher alive until its workers have been checked and signalled.
+            for m, fd in reversed(self.fds.items()):
                 current, state = jobs.inspect(m.pid)
                 if (current != m or state in (b"D", b"Z", b"X", b"T", b"t")
                         or time.monotonic() - message["tick"] > 1):
@@ -162,17 +140,10 @@ class Executor:
                 signal.pidfd_send_signal(fd, sig)
                 result["sent"] += 1
             result["status"] = "sent"
-            if sig == signal.SIGTERM:
-                self.term_at = time.monotonic()
-                self.deadline = self.term_at + grace
-            else:
-                self.finished = True
         except (OSError, ValueError, StopIteration, IndexError) as exc:
             result["error"] = type(exc).__name__
-            self.finished = True
         finally:
-            if self.finished:
-                self.close()
+            self.close()
         return result
 
 
@@ -207,6 +178,6 @@ class AutoExecutor:
         if not self.current:
             self.current = Executor(leader)
         result = self.current.advance(message, reading)
-        if not result and self.current.deadline is None:
+        if not result:
             self.close()
         return result

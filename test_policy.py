@@ -35,6 +35,16 @@ class Policy(unittest.TestCase):
         self.assertEqual(decide(sample(768, 768), {})["action"], "candidate")
         self.assertEqual(decide(sample(), {1001:900*G})["reviews"][0]["flag"], "granted")
 
+    def test_uid_limit_across_two_training_jobs(self):
+        s = sample(800,780)
+        a = s["group_hints"][0]
+        a.update(anon=400*G,launcher=True)
+        s["group_hints"].append(dict(a,pgid=90))
+        with patch.object(jobs,"members",return_value=(LEADER,WORKER)):
+            evaluate(s,{},())
+        self.assertEqual(s["decision"]["action"],"would_kill")
+        self.assertEqual(s["decision"]["target"]["pgid"],80)
+
     def test_no_single_source(self):
         for raw, residual in [(900, 200), (400, 900)]:
             self.assertNotIn("target", decide(sample(raw, residual), {}))
@@ -54,39 +64,28 @@ class Policy(unittest.TestCase):
             s = sample(300,100,"critical")
             s.update(local_estimate=free*G, effective_estimate=G, local_tte_s=30)
             d = decide(s,{})
-            if free < 192:
-                self.assertEqual(d["reason"],"local_pressure")
-                self.assertFalse(d["urgent"])
-            else:
-                self.assertEqual(d["action"],"alert")
-                self.assertNotIn("target",d)
+            self.assertEqual(d["action"],"alert")
+            self.assertNotIn("target",d)
 
     def test_incomplete(self):
         for change in (dict(level="unknown"),dict(missed=1),dict(scan_error="x"),
                        dict(dropped=1),dict(sample_gap=True),dict(stale=True)):
             self.assertEqual(decide(dict(sample(), **change), {})["action"], "hold")
 
-    def test_ambiguous_or_slow(self):
-        s = sample(300, 100, "danger")
-        win = s["growth_review"][0]
-        win["uid_hints"] *= 2
-        self.assertEqual(decide(s, {})["reason"], "ambiguous")
-        win["anon_shmem_delta"] = G
-        self.assertNotIn("target", decide(s, {}))
+    def test_growth_never_authorizes_or_verifies_below_limits(self):
+        for free in (128,160,300):
+            s = sample(300,200,"critical")
+            s.update(limit=2008*G, local_estimate=free*G, local_tte_s=0.1)
+            with patch.object(jobs,"members") as verify:
+                self.assertFalse(evaluate(s,{},()))
+                verify.assert_not_called()
+                self.assertEqual(s["decision"]["action"],"alert")
 
-    def test_confirm_and_escalate(self):
-        with patch.object(jobs, "members", return_value=(LEADER,WORKER)):
-            s = sample(300, 200, "danger")
-            old = evaluate(s, {}, ())
-            self.assertEqual(s["decision"]["reason"], "confirming_job")
-            evaluate(s, {}, old)
-            self.assertEqual(s["decision"]["action"], "would_term")
-            s["level"] = "critical"
-            s["local_tte_s"] = 2
-            evaluate(s, {}, old)
-            self.assertEqual(s["decision"]["action"], "would_kill")
-            evaluate(s, {}, (LEADER,))
-            self.assertEqual(s["decision"]["action"], "hold")
+    def test_exact_limit_kills_on_first_verified_scan(self):
+        s = sample(768,768)
+        with patch.object(jobs,"members",return_value=(LEADER,WORKER)):
+            evaluate(s,{},())
+            self.assertEqual(s["decision"]["action"],"would_kill")
 
     def test_personal_without_any_growth(self):
         s = sample()
@@ -94,10 +93,10 @@ class Policy(unittest.TestCase):
         s["uid_raw_delta"] = {1001:0}
         with patch.object(jobs,"members",return_value=(LEADER,WORKER)):
             old = evaluate(s,{},())
-            self.assertEqual(s["decision"]["action"],"hold")
+            self.assertEqual(s["decision"]["action"],"would_kill")
             evaluate(s,{},old)
             self.assertEqual(s["decision"]["reason"],"personal_limit")
-            self.assertEqual(s["decision"]["action"],"would_term")
+            self.assertEqual(s["decision"]["action"],"would_kill")
             self.assertFalse(evaluate(s,{1001:900*G},old))
             self.assertEqual(s["decision"]["action"],"alert")
 
@@ -110,10 +109,10 @@ class Policy(unittest.TestCase):
         duplicated["growth_review"] = []
         self.assertNotIn("target",decide(duplicated,{}))
 
-    def test_existing_growth_evidence_is_preserved(self):
+    def test_growth_cannot_bypass_group_safety(self):
         s = sample()
         s["group_hints"][0]["anon"] = 300*G
-        self.assertEqual(decide(s,{})["reason"],"personal_growth")
+        self.assertNotIn("target",decide(s,{}))
 
     def test_root_and_shm(self):
         s = sample()

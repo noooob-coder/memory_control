@@ -87,39 +87,19 @@ def classify(free, tte):
     return "normal"
 
 
-def reserve_grace(m):
-    """Recheck container pressure independently of host MemAvailable."""
-    free = m.get("local_estimate")
-    if m.get("limit") != POOL + RESERVE or free is None:
-        return None
-    if local_urgent(m):
-        return 0
-    return 1 if free < RESERVE and not m.get("writeback_pending") else None
+def reserve_breached(m):
+    return (m.get("limit") == POOL + RESERVE and m.get("local_estimate") is not None
+            and m["local_estimate"] < RESERVE)
 
 
-def local_urgent(m):
-    tte = m.get("local_tte_s")
-    return m["local_estimate"] < EMERGENCY or (tte is not None and tte <= 3)
-
-
-def summarize(rows):
+def summarize(rows, diagnostics=True):
     m = rows[-1]
     free = headroom(m)
-    rates, tte, local_tte = trends(rows)
+    rates, tte, local_tte = trends(rows) if diagnostics else ({}, None, None)
     local = local_headroom(m)
-    # Bound the deferral for a dirty-only dip. Never defer emergencies.
-    pending = False
-    if (EMERGENCY <= local < RESERVE <= local + m["file_dirty"] + m["file_writeback"]
-            and proxy(m) <= POOL and tte is None):
-        since = m["t"]
-        for prior in reversed(rows):
-            if local_headroom(prior) >= RESERVE:
-                break
-            since = prior["t"]
-        pending = m["t"] - since < 10
     return dict(current=m["current"], limit=m["limit"], direct=m["limit"] - m["current"],
                 effective_estimate=free, local_estimate=local,
-                reserve_target=RESERVE, writeback_pending=pending,
+                reserve_target=RESERVE,
                 host_available=m["host_available"],
                 anon=m["anon"], shmem=m["shmem"], file=m["file"],
                 dirty=m["file_dirty"], writeback=m["file_writeback"],

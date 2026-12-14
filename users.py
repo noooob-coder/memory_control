@@ -22,7 +22,7 @@ def parse_stat(raw):
     return rest[0], int(rest[1]), int(rest[2]), int(rest[3]), int(rest[19])
 
 
-def scan():
+def scan(details=True):
     users = defaultdict(Counter)
     jobs = defaultdict(Counter)
     skipped = 0
@@ -36,13 +36,15 @@ def scan():
                 def opener(name, flags):
                     return os.open(name, flags, dir_fd=fd)
 
-                with open("stat", "rb", opener=opener) as f:
-                    raw = f.read()
-                    state, ppid, pgid, sid, start = parse_stat(raw)
-                if state == b"Z":
-                    continue
+                if details:
+                    with open("stat", "rb", opener=opener) as f:
+                        raw = f.read()
+                        state, ppid, pgid, sid, start = parse_stat(raw)
                 with open("status", "rb", opener=opener) as f:
-                    s = dict(line.split(b":", 1) for line in f if b":" in line)
+                    s = dict(line.split(b":", 1) for line in f
+                             if line.startswith((b"Uid:",b"Threads:",b"RssAnon:",b"RssShmem:",b"RssFile:",b"State:")))
+                if s[b"State"].strip().startswith(b"Z"):
+                    continue
             finally:
                 os.close(fd)
             uid = int(s[b"Uid"].split()[1])
@@ -50,6 +52,8 @@ def scan():
             for key in ("Anon", "Shmem", "File"):
                 counts[key.lower()] = int(s[("Rss" + key).encode()].split()[0]) * 1024
             users[uid].update(counts)
+            if not details:
+                continue
             # Groups are hints only. A PGID or an orphan's PPID is not a job boundary.
             group = jobs[uid, sid, pgid]
             group.update(counts)
@@ -102,8 +106,8 @@ def shm_status(path="/dev/shm", max_entries=4096):
     return result
 
 
-def report(container_anon, allowed):
-    users, jobs, missed = scan()
+def report(container_anon, allowed, *, details=True, diagnostics=True):
+    users, jobs, missed = scan(details)
     threads = sum(s["threads"] for s in users.values())
     total = sum(s["anon"] for s in users.values())
     rows = {}
@@ -113,7 +117,7 @@ def report(container_anon, allowed):
         raw = s["anon"] + s["shmem"]
         flag = ("review" if raw >= PERSONAL else "high" if raw >= 704 * GIB
                 else "watch" if raw >= 640 * GIB else "normal")
-        rows[uid] = dict(s, raw_flag=flag, residual_hint=None if missed else
+        rows[uid] = dict(s, rss_total=raw + s["file"], raw_flag=flag, residual_hint=None if missed else
                          residual(container_anon, s["anon"], total - s["anon"], threads))
     groups = [dict(uid=u, sid=sid, pgid=pg, **s)
               for (u, sid, pg), s in jobs.items() if u in allowed]
@@ -127,7 +131,8 @@ def report(container_anon, allowed):
             included.add(g["uid"])
     return dict(uid_stats=rows, group_hints=hints, missed=missed,
                 all_rss_anon=total, anon_difference=container_anon - total,
-                pool_target=POOL, personal_policy=PERSONAL, shm=shm_status())
+                pool_target=POOL, personal_policy=PERSONAL,
+                **({"shm":shm_status()} if diagnostics else {}))
 
 
 def quick_hints(seconds=0.02):

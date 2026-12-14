@@ -85,6 +85,16 @@ class Attribution(unittest.TestCase):
         self.assertEqual(r["uid_stats"][1001]["raw_flag"], "review")
         self.assertEqual(r["uid_stats"][1001]["residual_hint"], 247*G)
 
+    def test_uid_only_report_sums_without_shm_inventory(self):
+        counts = {1001:Counter(anon=G,shmem=2*G,file=3*G)}
+        with patch.object(users,"scan",return_value=(counts,{},0)) as scan, \
+             patch.object(users,"shm_status") as shm:
+            r = users.report(10*G,{1001},details=False,diagnostics=False)
+        scan.assert_called_once_with(False)
+        shm.assert_not_called()
+        self.assertEqual(r["uid_stats"][1001]["rss_total"],6*G)
+        self.assertFalse(r["group_hints"])
+
     def test_incomplete_scan_and_file_rss(self):
         counts = {1001:Counter(anon=G, shmem=0, file=900*G)}
         with patch.object(users, "scan", return_value=(counts, {}, 1)), \
