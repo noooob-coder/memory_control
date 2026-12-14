@@ -15,6 +15,8 @@ def sample(raw=800, residual=780, level="normal"):
     hint = dict(uid=1001, aligned_intervals=2, raw_delta=8*G, groups=[group])
     win = dict(intervals=2, interval_s=4, anon_shmem_delta=8*G, uid_hints=[hint])
     return dict(level=level, local_estimate=100*G, growth_Bps={"1":2*G}, shm=dict(level="normal"),
+                anon=1100*G, group_hints=[dict(uid=1001, pgid=80, sid=30, leader_start_ticks=100,
+                                                anon=raw*G, shmem=0)],
                 uid_stats={1001:dict(anon=raw*G, shmem=0, residual_hint=residual*G)},
                 uid_raw_delta={1001:4*G}, growth_review=[win])
 
@@ -37,6 +39,7 @@ class Policy(unittest.TestCase):
         for raw, residual in [(900, 200), (400, 900)]:
             self.assertNotIn("target", decide(sample(raw, residual), {}))
         s = sample()
+        s["group_hints"] = []
         s["growth_review"] = []
         self.assertEqual(decide(s, {})["action"], "alert")
 
@@ -52,7 +55,7 @@ class Policy(unittest.TestCase):
             self.assertEqual(decide(dict(sample(), **change), {})["action"], "hold")
 
     def test_ambiguous_or_slow(self):
-        s = sample()
+        s = sample(300, 100, "danger")
         win = s["growth_review"][0]
         win["uid_hints"] *= 2
         self.assertEqual(decide(s, {})["reason"], "ambiguous")
@@ -72,10 +75,32 @@ class Policy(unittest.TestCase):
             evaluate(s, {}, (LEADER,))
             self.assertEqual(s["decision"]["action"], "hold")
 
-    def test_personal_two_second_scans(self):
+    def test_personal_without_any_growth(self):
         s = sample()
-        s["growth_review"].insert(0, dict(intervals=1))
-        self.assertEqual(decide(s, {})["reason"], "personal_growth")
+        s["growth_review"] = []
+        s["uid_raw_delta"] = {1001:0}
+        with patch.object(jobs,"members",return_value=(LEADER,WORKER)):
+            old = evaluate(s,{},())
+            self.assertEqual(s["decision"]["action"],"hold")
+            evaluate(s,{},old)
+            self.assertEqual(s["decision"]["reason"],"personal_limit")
+            self.assertEqual(s["decision"]["action"],"would_term")
+            self.assertFalse(evaluate(s,{1001:900*G},old))
+            self.assertEqual(s["decision"]["action"],"alert")
+
+    def test_quota_not_attributed_to_minor_group_or_duplicated_anon(self):
+        s = sample()
+        s["growth_review"] = []
+        s["group_hints"][0]["anon"] = 20*G
+        self.assertNotIn("target",decide(s,{}))
+        duplicated = sample(2000,800)
+        duplicated["growth_review"] = []
+        self.assertNotIn("target",decide(duplicated,{}))
+
+    def test_existing_growth_evidence_is_preserved(self):
+        s = sample()
+        s["group_hints"][0]["anon"] = 300*G
+        self.assertEqual(decide(s,{})["reason"],"personal_growth")
 
     def test_root_and_shm(self):
         s = sample()

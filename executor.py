@@ -62,6 +62,8 @@ def request(leader, group, packet, tick):
     info = dict(seq=packet["seq"], pgid=leader.pid, start=leader.start, target_uid=leader.uid,
                 reason=decision["reason"], level=packet["level"],
                 effective_estimate=packet["effective_estimate"])
+    if decision["reason"] == "personal_limit":
+        info.update(limit=decision["limit"], residual_hint=decision["residual_hint"])
     admin.record(leader.uid, "intent", **info)
     return json.dumps(dict(tick=tick, info=info, action=decision["action"],
                            members=[[*m[:6], m.name.decode("ascii"), m.tty] for m in group])).encode()
@@ -108,7 +110,9 @@ class Executor:
         info = message["info"]
         urgent = message["action"] == "would_kill"
         if (message["action"] not in ("would_kill", "would_term")
-                or info["reason"] not in ("personal_growth", "local_pressure")
+                or info["reason"] not in ("personal_limit", "personal_growth", "local_pressure")
+                or (info["reason"] == "personal_limit" and
+                    (urgent or info["residual_hint"] < info["limit"] or reading.get("anon",0) < info["limit"]))
                 or not 0 <= now - message["tick"] <= 1 or reading.get("sample_gap")
                 or reading["level"] == "unknown" or reading["limit"] != 2008*GIB
                 or (info["reason"] == "local_pressure" and (reading["level"] not in PRESSURE

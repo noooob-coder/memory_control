@@ -315,6 +315,12 @@ class Isolated(unittest.TestCase):
             os.fstat(pinned)
 
     def test_auto_socket_policy_and_real_child_only(self):
+        self.run_auto_child(False)
+
+    def test_real_quota_term_led_upgrade_no_pressure(self):
+        self.run_auto_child(True)
+
+    def run_auto_child(self, quota):
         # Replace memory readings only. Use the control channel, real procfs,
         # audit, identity checks and pidfd delivery for this isolated child.
         p, manual = self.child(True)
@@ -323,6 +329,8 @@ class Isolated(unittest.TestCase):
         self.addCleanup(engine.close)
         def snapshot():
             current = round((time.monotonic()-start)*10*GIB)
+            if quota:
+                current = -900*GIB
             return dict(t=time.monotonic(),limit=2008*GIB, current=1900*GIB+current,
                         host_available=1000*GIB,anon=1800*GIB+current,shmem=0,
                         file=0,file_dirty=0,file_writeback=0,active_file=0,inactive_file=0,
@@ -330,7 +338,7 @@ class Isolated(unittest.TestCase):
                         events={},psi=dict(some=0,full=0))
         def report(total, allowed):
             self.assertIn(m.uid,allowed)
-            raw = total-1500*GIB
+            raw = 800*GIB if quota else total-1500*GIB
             return dict(uid_stats={m.uid:dict(anon=raw,shmem=0,residual_hint=raw)},
                         group_hints=[dict(uid=m.uid,sid=m.sid,pgid=p.pid,
                                           leader_start_ticks=m.start,anon=raw,shmem=0)],
@@ -341,11 +349,16 @@ class Isolated(unittest.TestCase):
              patch("sys.stdout",new_callable=io.StringIO) as out, \
              ThreadPoolExecutor(1) as pool, a,b:
             b.settimeout(6)
-            future = pool.submit(memguard.sampler,a,23,engine)
-            self.assertEqual(memguard.guardian(b,23,"auto"),0)
+            count = 30 if quota else 23
+            future = pool.submit(memguard.sampler,a,count,engine)
+            self.assertEqual(memguard.guardian(b,count,"auto"),0)
             future.result(timeout=5)
         self.assertEqual(p.wait(timeout=2),-signal.SIGKILL)
         events = [json.loads(x)["intervention"] for x in out.getvalue().splitlines()
                   if '"intervention"' in x]
-        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)])
+        if quota:
+            self.assertEqual([e["signal"] for e in events],["SIGTERM","SIGKILL"])
+            self.assertTrue(all(e["reason"]=="personal_limit" and e["level"]=="normal"
+                                and e["limit"]==768*GIB for e in events))
+        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)]*(2 if quota else 1))
         self.assertEqual(admin.events(m.uid)[0]["kind"],"result")

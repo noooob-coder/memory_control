@@ -28,18 +28,37 @@ def decide(row, grants):
     if pressure or result["reviews"] or row["shm"]["level"] != "normal":
         result.update(action="alert", reason="pressure" if pressure else
                       "personal" if result["reviews"] else "shm")
-    if not row.get("growth_review") or not (over or pressure):
-        return result
+    local = (pressure and row["local_estimate"] < 250 * GIB and
+             (row["growth_Bps"]["1"] or 0) > 0)
+    if (over or local) and row.get("growth_review"):
+        choice = growth_candidate(row, result, over, local)
+        if choice:
+            return choice
+
+    # Quota enforcement does not depend on a growth window or global pressure.
+    # Never guess a victim from a minor process, a tie or impossible aggregate.
+    for uid in sorted(over, key=lambda u: row["uid_stats"][u]["residual_hint"], reverse=True):
+        stats = row["uid_stats"][uid]
+        if stats["anon"] > row["anon"]:
+            continue
+        groups = [g for g in row["group_hints"] if g["uid"] == uid and
+                  g["anon"] * 2 > stats["anon"] and "leader_start_ticks" in g]
+        if len(groups) == 1:
+            target = {k: groups[0][k] for k in ("uid", "sid", "pgid", "leader_start_ticks")}
+            return dict(result, action="candidate", reason="personal_limit", target=target,
+                        limit=grants.get(uid, PERSONAL), residual_hint=stats["residual_hint"],
+                        urgent=False)
+    return result
+
+
+def growth_candidate(row, result, over, local):
     recent = row["growth_review"][0]
     if recent["intervals"] == 1:
         recent = row["growth_review"][-1]
-    # Require local pressure, not just a low host MemAvailable or dirty NFS pages.
-    local = (pressure and row["local_estimate"] < 250 * GIB and
-             (row["growth_Bps"]["1"] or 0) > 0)
     threshold = recent["interval_s"] * 32 * GIB / 60
     growth = recent["anon_shmem_delta"]
     if growth < threshold:
-        return result
+        return None
     choices = []
     for hint in recent["uid_hints"]:
         uid = hint["uid"]
@@ -54,10 +73,9 @@ def decide(row, grants):
     if len(choices) != 1:
         if choices:
             result.update(action="hold", reason="ambiguous")
-        return result
-    target = choices[0]
-    reason = "personal_growth" if target["uid"] in over else "local_pressure"
-    return dict(result, action="candidate", reason=reason, target=target,
+        return None
+    reason = "local_pressure" if local else "personal_growth"
+    return dict(result, action="candidate", reason=reason, target=choices[0],
                 urgent=local and row["level"] in ("critical", "emergency"),
                 interval_s=recent["interval_s"], anon_shmem_delta=growth)
 

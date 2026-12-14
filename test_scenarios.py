@@ -31,6 +31,9 @@ def replay(kind, grant=None):
             if kind == "personal":
                 own += 500*G
                 m.update(current=1100*G+inc,anon=1000*G+inc)
+            if kind in ("steady","falling","recovered","unconfirmed"):
+                own = (800-i if kind == "recovered" else 820-i if kind == "falling" else 800)*G
+                m.update(current=1150*G,anon=1100*G)
             if kind == "fork":
                 own *= 8
                 m.update(current=1790*G,anon=1700*G)
@@ -49,7 +52,7 @@ def replay(kind, grant=None):
             packet = metrics.summarize(snapshots)
             uid = dict(anon=own,shmem=0,residual_hint=min(own,m["anon"]-900*G),
                        raw_flag="review" if own>=768*G else "normal")
-            if kind == "personal":
+            if kind in ("personal","steady","falling","recovered"):
                 uid["residual_hint"] = own-2*G
             packet.update(seq=i+1,samples_requested=41,mode="dry-run",dropped=0,
                           missed=int(kind=="miss" and i%6==0),uid_stats={1001:uid},
@@ -73,6 +76,17 @@ class Scenarios(unittest.TestCase):
     def test_grant_and_default_limit(self):
         self.assertGreater(replay("personal")["decisions"]["would_term"],0)
         self.assertEqual(replay("personal",{1001:1000*G})["decisions"]["would_term"],0)
+
+    def test_personal_limit_without_growth_or_pressure(self):
+        for kind in ("steady", "falling"):
+            with self.subTest(kind=kind):
+                result = replay(kind)
+                self.assertEqual(result["levels"]["normal"],21)
+                self.assertGreater(result["decisions"]["would_term"],0)
+                self.assertEqual(result["decisions"]["would_kill"],0)
+        self.assertEqual(replay("steady",{1001:900*G})["decisions"]["would_term"],0)
+        self.assertEqual(replay("unconfirmed")["decisions"]["would_term"],0)
+        self.assertGreater(replay("recovered")["decisions"]["alert"],0)
 
     def test_no_false_candidates(self):
         for kind in ("host","checkpoint","fork","shm","miss"):
