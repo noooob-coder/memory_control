@@ -29,11 +29,15 @@ def sample():
                 psi=psi, events=events, **m)
 
 
-def headroom(m):
+def local_headroom(m):
     files = min(m["file"] - m["shmem"], m["active_file"] + m["inactive_file"])
     clean = max(0, files - m["file_dirty"] - m["file_writeback"])
     direct = m["limit"] - m["current"]
-    return max(0, min(m["host_available"], direct + clean * 4 // 5))
+    return max(0, direct + clean * 4 // 5)
+
+
+def headroom(m):
+    return min(m["host_available"], local_headroom(m))
 
 
 def proxy(m):
@@ -83,7 +87,8 @@ def summarize(rows):
     free = headroom(m)
     rates, tte = trends(rows)
     return dict(current=m["current"], limit=m["limit"], direct=m["limit"] - m["current"],
-                effective_estimate=free, host_available=m["host_available"],
+                effective_estimate=free, local_estimate=local_headroom(m),
+                host_available=m["host_available"],
                 anon=m["anon"], shmem=m["shmem"], file=m["file"],
                 dirty=m["file_dirty"], writeback=m["file_writeback"],
                 hard_proxy=proxy(m), growth_Bps=rates, tte_s=tte,

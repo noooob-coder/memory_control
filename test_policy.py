@@ -14,7 +14,7 @@ def sample(raw=800, residual=780, level="normal"):
     group = dict(pgid=80, sid=30, leader_start_ticks=100, raw_delta=8*G)
     hint = dict(uid=1001, aligned_intervals=2, raw_delta=8*G, groups=[group])
     win = dict(intervals=2, interval_s=4, anon_shmem_delta=8*G, uid_hints=[hint])
-    return dict(level=level, direct=100*G, growth_Bps={"1":2*G}, shm=dict(level="normal"),
+    return dict(level=level, local_estimate=100*G, growth_Bps={"1":2*G}, shm=dict(level="normal"),
                 uid_stats={1001:dict(anon=raw*G, shmem=0, residual_hint=residual*G)},
                 uid_raw_delta={1001:4*G}, growth_review=[win])
 
@@ -41,7 +41,7 @@ class Policy(unittest.TestCase):
         self.assertEqual(decide(s, {})["action"], "alert")
 
     def test_external_pressure_no_target(self):
-        for change in (dict(direct=500*G),dict(growth_Bps={"1":0}),dict(uid_raw_delta={})):
+        for change in (dict(local_estimate=500*G),dict(growth_Bps={"1":0}),dict(uid_raw_delta={})):
             s = sample(300, 100, "critical")
             s.update(change)
             self.assertNotIn("target", decide(s, {}))

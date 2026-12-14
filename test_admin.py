@@ -1,5 +1,7 @@
 """Exercise admin actions only in isolated temporary directories and PTYs."""
 import os
+import io
+import json
 from pathlib import Path
 import stat
 import sys
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admin
+import memguard
 from metrics import GIB as G
 
 
@@ -105,6 +108,19 @@ class Database(unittest.TestCase):
         self.base.chmod(0o777)
         with self.assertRaises(PermissionError):
             admin.record(65534,"revoke")
+
+    def test_admin_cli_end_to_end(self):
+        def cli(*args):
+            with patch.object(sys,"argv",["memguard",*args]), \
+                 patch.object(admin,"user_id",return_value=65534), \
+                 patch("sys.stdout",new_callable=io.StringIO) as out:
+                self.assertEqual(memguard.main(),0)
+                return json.loads(out.getvalue())
+        self.assertEqual(cli("grant","test","1000G","--ttl","1h")["ttl"],3600)
+        self.assertEqual(cli("grants")["65534"][0],1000*G)
+        self.assertEqual(cli("revoke","test")["kind"],"revoke")
+        self.assertEqual(cli("grants"),{})
+        self.assertEqual(len(cli("events","test")),2)
 
     def test_failed_transaction_does_not_change_grant(self):
         admin.record(65534,"grant",cap=900*G,ttl=60)

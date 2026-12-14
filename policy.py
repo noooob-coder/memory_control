@@ -34,7 +34,7 @@ def decide(row, grants):
     if recent["intervals"] == 1:
         recent = row["growth_review"][-1]
     # Require local pressure, not just a low host MemAvailable or dirty NFS pages.
-    local = (pressure and row["direct"] < 250 * GIB and
+    local = (pressure and row["local_estimate"] < 250 * GIB and
              (row["growth_Bps"]["1"] or 0) > 0)
     threshold = recent["interval_s"] * 32 * GIB / 60
     growth = recent["anon_shmem_delta"]
