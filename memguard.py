@@ -12,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from metrics import sample, summarize
+from review import annotate, summary
 from users import accounts, quick_hints, report
 
 
@@ -34,10 +35,13 @@ def sampler(channel, samples):
         tick = time.monotonic()
         try:
             m = sample()
-            if rows and m["t"] - rows[-1]["t"] > 0.5:
+            gap = bool(rows and m["t"] - rows[-1]["t"] > 0.5)
+            if gap:
                 rows.clear()
             rows.append(m)
             reading = summarize(rows)
+            if gap:
+                reading["sample_gap"] = True
         except (OSError, KeyError, ValueError, StopIteration) as exc:
             rows.clear()
             reading = dict(level="unknown", error=type(exc).__name__)
@@ -69,8 +73,7 @@ def sampler(channel, samples):
 def guardian(channel, samples):
     allowed = accounts()
     next_scan = last = 0
-    prior_uids = {}
-    prior_tick = None
+    history = deque(maxlen=55)
     previous = None
     while True:
         raw = channel.recv(16384)
@@ -82,45 +85,53 @@ def guardian(channel, samples):
         last = seq
         level = packet["level"]
         tick = packet.pop("tick")
+        packet.update(mode="observe", dropped=dropped, samples_requested=samples)
         age = time.monotonic() - tick
         if age > 1:
-            print(json.dumps(dict(seq=seq, mode="observe", stale=True,
+            history.clear()
+            print(json.dumps(dict(seq=seq, mode="observe", samples_requested=samples, stale=True,
                                   age_s=round(age, 3), dropped=dropped)), flush=True)
             previous = None
             if seq == samples:
                 return 1
             continue
-        if tick >= next_scan or level != previous or seq == samples or dropped or "fallback" in packet:
+        if (tick >= next_scan or level != previous or seq == samples or dropped or
+                "sample_gap" in packet or "fallback" in packet):
             if "anon" in packet:
                 try:
                     packet.update(report(packet["anon"], allowed))
-                    current = {u: s["anon"] + s["shmem"]
-                               for u, s in packet["uid_stats"].items()}
-                    if prior_tick is not None and not packet["missed"]:
-                        packet["uid_delta_interval_s"] = round(tick - prior_tick, 4)
-                        packet["uid_raw_delta"] = {u: current.get(u, 0) - prior_uids.get(u, 0)
-                                                   for u in current.keys() | prior_uids.keys()}
-                    prior_tick = None if packet["missed"] else tick
-                    prior_uids = current
-                    if seq < samples and not packet["missed"]:
+                    age = time.monotonic() - tick
+                    if age > 1:
+                        packet.update(stale=True, age_s=round(age, 3))
+                    elif seq < samples and not packet["missed"]:
                         try:
                             channel.send(struct.pack("d", tick), socket.MSG_DONTWAIT)
                         except (BlockingIOError, BrokenPipeError, ConnectionResetError):
                             pass
                 except OSError as exc:
                     packet["scan_error"] = type(exc).__name__
+            annotate(history, tick, packet)
             next_scan = tick + (2 if level in ("normal", "attention") else 0.4)
             previous = level
-            print(json.dumps(dict(mode="observe", dropped=dropped, **packet)), flush=True)
+            print(json.dumps(packet), flush=True)
             if seq == samples:
-                return int(level == "unknown" or "scan_error" in packet)
+                return int(level == "unknown" or "scan_error" in packet or "stale" in packet)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["observe"])
-    parser.add_argument("--samples", type=int, default=1, help="number of 200 ms samples")
+    commands = parser.add_subparsers(dest="mode", required=True)
+    observe = commands.add_parser("observe", help="sample memory in the foreground")
+    observe.add_argument("--samples", type=int, default=1, help="number of 200 ms samples")
+    commands.add_parser("summary", help="summarize one observe JSONL stream from stdin")
     args = parser.parse_args()
+    if args.mode == "summary":
+        try:
+            result = summary(sys.stdin)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result))
+        return int(result["reached_end"] is False or result["min_effective_estimate"] is None)
     if args.samples < 1:
         parser.error("--samples must be positive")
     prepare_fds()
