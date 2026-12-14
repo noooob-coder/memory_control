@@ -11,6 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from policy import evaluate
 from metrics import sample, summarize
 from review import annotate, summary
 from users import accounts, quick_hints, report
@@ -70,7 +71,8 @@ def sampler(channel, samples):
             time.sleep(max(0, tick + 0.2 - time.monotonic()))
 
 
-def guardian(channel, samples):
+def guardian(channel, samples, mode="observe"):
+    confirmed = ()
     allowed = accounts()
     next_scan = last = 0
     history = deque(maxlen=55)
@@ -85,12 +87,15 @@ def guardian(channel, samples):
         last = seq
         level = packet["level"]
         tick = packet.pop("tick")
-        packet.update(mode="observe", dropped=dropped, samples_requested=samples)
+        packet.update(mode=mode, dropped=dropped, samples_requested=samples)
         age = time.monotonic() - tick
         if age > 1:
             history.clear()
-            print(json.dumps(dict(seq=seq, mode="observe", samples_requested=samples, stale=True,
-                                  age_s=round(age, 3), dropped=dropped)), flush=True)
+            confirmed = ()
+            packet.update(stale=True, age_s=round(age, 3))
+            if mode != "observe":
+                evaluate(packet, {}, ())
+            print(json.dumps(packet), flush=True)
             previous = None
             if seq == samples:
                 return 1
@@ -111,6 +116,8 @@ def guardian(channel, samples):
                 except OSError as exc:
                     packet["scan_error"] = type(exc).__name__
             annotate(history, tick, packet)
+            if mode != "observe":
+                confirmed = evaluate(packet, {}, confirmed)
             next_scan = tick + (2 if level in ("normal", "attention") else 0.4)
             previous = level
             print(json.dumps(packet), flush=True)
@@ -123,6 +130,8 @@ def main():
     commands = parser.add_subparsers(dest="mode", required=True)
     observe = commands.add_parser("observe", help="sample memory in the foreground")
     observe.add_argument("--samples", type=int, default=1, help="number of 200 ms samples")
+    dry = commands.add_parser("dry-run", help="simulate policy; never signal")
+    dry.add_argument("--samples", type=int, default=1)
     commands.add_parser("summary", help="summarize one observe JSONL stream from stdin")
     args = parser.parse_args()
     if args.mode == "summary":
@@ -148,7 +157,7 @@ def main():
     writer.close()
     try:
         with reader:
-            status = guardian(reader, args.samples)
+            status = guardian(reader, args.samples, args.mode)
     finally:
         _, child = os.waitpid(pid, 0)
     return status or int(child != 0)

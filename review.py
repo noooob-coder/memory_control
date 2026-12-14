@@ -78,6 +78,7 @@ def window(rows):
 
 def summary(lines):
     """Read one foreground run. Sequence gaps alone are normal between UID scans."""
+    decisions = Counter()
     levels = Counter()
     shm_levels = Counter()
     quality = Counter()
@@ -89,13 +90,15 @@ def summary(lines):
     for index, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
-            if row["mode"] != "observe" or type(row["seq"]) is not int or row["seq"] <= last:
+            if row["mode"] not in ("observe", "dry-run") or type(row["seq"]) is not int or row["seq"] <= last:
                 raise ValueError
             last = row["seq"]
             if index == 1:
                 requested = row.get("samples_requested")
             if requested != row.get("samples_requested") or (requested and last > requested):
                 raise ValueError
+            if row["mode"] != "observe":
+                decisions[row["decision"]["action"]] += 1
             quality["dropped"] += row["dropped"]
             if row.get("stale"):
                 quality["stale"] += 1
@@ -143,7 +146,7 @@ def summary(lines):
             raise ValueError(f"invalid observe record at line {index}") from exc
     if not last:
         raise ValueError("empty observe stream")
-    return dict(last_seq=last, samples_requested=requested,
+    return dict(decisions=decisions, last_seq=last, samples_requested=requested,
                 reached_end=None if requested is None else last == requested,
                 levels=levels, shm_levels=shm_levels, quality=quality, event_increases=changes,
                 min_effective_estimate=minimum, peak_shm_pct=shm_peak,

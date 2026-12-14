@@ -1,0 +1,104 @@
+"""Synthetic, non-signalling policy and job boundary tests."""
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jobs
+from metrics import GIB as G
+from policy import decide, evaluate
+
+
+def sample(raw=800, residual=780, level="normal"):
+    group = dict(pgid=80, sid=30, leader_start_ticks=100, raw_delta=8*G)
+    hint = dict(uid=1001, aligned_intervals=2, raw_delta=8*G, groups=[group])
+    win = dict(intervals=2, interval_s=4, anon_shmem_delta=8*G, uid_hints=[hint])
+    return dict(level=level, direct=100*G, growth_Bps={"1":2*G}, shm=dict(level="normal"),
+                uid_stats={1001:dict(anon=raw*G, shmem=0, residual_hint=residual*G)},
+                uid_raw_delta={1001:4*G}, growth_review=[win])
+
+
+LEADER = jobs.Member(80, 100, 40, 1001, 30, 80, b"torchrun")
+WORKER = jobs.Member(81, 110, 80, 1001, 30, 80, b"python")
+
+
+class Policy(unittest.TestCase):
+    def test_limits(self):
+        for raw, flag in [(640,"watch"), (704,"high"), (768,"review")]:
+            d = decide(sample(raw, 1), {})
+            self.assertEqual(d["action"], "alert")
+            self.assertEqual(d["reviews"][0]["flag"], flag)
+        self.assertEqual(decide(sample(639, 1), {})["action"], "observe")
+        self.assertEqual(decide(sample(768, 768), {})["action"], "candidate")
+        self.assertEqual(decide(sample(), {1001:900*G})["reviews"][0]["flag"], "granted")
+
+    def test_no_single_source(self):
+        for raw, residual in [(900, 200), (400, 900)]:
+            self.assertNotIn("target", decide(sample(raw, residual), {}))
+        s = sample()
+        s["growth_review"] = []
+        self.assertEqual(decide(s, {})["action"], "alert")
+
+    def test_external_pressure_no_target(self):
+        for change in (dict(direct=500*G),dict(growth_Bps={"1":0}),dict(uid_raw_delta={})):
+            s = sample(300, 100, "critical")
+            s.update(change)
+            self.assertNotIn("target", decide(s, {}))
+
+    def test_incomplete(self):
+        for change in (dict(level="unknown"),dict(missed=1),dict(scan_error="x"),
+                       dict(dropped=1),dict(sample_gap=True),dict(stale=True)):
+            self.assertEqual(decide(dict(sample(), **change), {})["action"], "hold")
+
+    def test_ambiguous_or_slow(self):
+        s = sample()
+        win = s["growth_review"][0]
+        win["uid_hints"] *= 2
+        self.assertEqual(decide(s, {})["reason"], "ambiguous")
+        win["anon_shmem_delta"] = G
+        self.assertNotIn("target", decide(s, {}))
+
+    def test_confirm_and_escalate(self):
+        with patch.object(jobs, "members", return_value=(LEADER,WORKER)):
+            s = sample(300, 200, "danger")
+            old = evaluate(s, {}, ())
+            self.assertEqual(s["decision"]["reason"], "confirming_job")
+            evaluate(s, {}, old)
+            self.assertEqual(s["decision"]["action"], "would_term")
+            s["level"] = "critical"
+            evaluate(s, {}, old)
+            self.assertEqual(s["decision"]["action"], "would_kill")
+            evaluate(s, {}, (LEADER,))
+            self.assertEqual(s["decision"]["action"], "hold")
+
+    def test_personal_two_second_scans(self):
+        s = sample()
+        s["growth_review"].insert(0, dict(intervals=1))
+        self.assertEqual(decide(s, {})["reason"], "personal_growth")
+
+    def test_root_and_shm(self):
+        s = sample()
+        s["uid_stats"] = {0:s["uid_stats"][1001]}
+        s["shm"]["level"] = "warning"
+        self.assertEqual(decide(s, {})["reason"], "shm")
+
+
+class Boundary(unittest.TestCase):
+    def check(self, leader=LEADER, worker=WORKER, state=b"S"):
+        target = decide(sample(), {})["target"]
+        with patch.object(jobs.os, "listdir", return_value=["80","81"]), patch.object(
+                jobs, "inspect", side_effect=[(leader,b"S"),(worker,state)]):
+            return jobs.members(target)
+
+    def test_valid_and_zombie(self):
+        self.assertEqual(self.check(), (LEADER,WORKER))
+        self.assertEqual(self.check(state=b"Z"), (LEADER,))
+
+    def test_protected_or_incomplete(self):
+        for change in (dict(uid=0),dict(uid=1234),dict(name=b"sshd"),dict(name=b"node"),
+                       dict(ppid=1),dict(sid=88),dict(pgid=99),dict(ppid=81)):
+            self.assertFalse(self.check(worker=WORKER._replace(**change)))
+        self.assertFalse(self.check(state=b"D"))
+        self.assertFalse(self.check(leader=LEADER._replace(start=101)))
+        self.assertFalse(self.check(leader=LEADER._replace(name=b"bash")))
