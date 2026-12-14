@@ -28,6 +28,7 @@ def annotate(history, tick, packet):
               for s in packet["group_hints"] if "leader_start_ticks" in s}
     while history and tick - history[0].tick > 10:
         history.popleft()
+    packet["baseline_only"] = not history
     if history:
         previous, _, prior, _ = history[-1]
         packet["uid_delta_interval_s"] = round(tick - previous, 4)

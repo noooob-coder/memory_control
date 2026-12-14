@@ -7,6 +7,9 @@ import stat
 from metrics import GIB, PERSONAL, POOL
 
 
+LAUNCHERS = {b"torchrun", b"pt_elastic", b"deepspeed", b"accelerate"}
+
+
 def accounts():
     # Numeric effective UIDs, including newly created, LDAP and unmapped accounts.
     # range membership is constant-time. 0 and the uid_t sentinel are never targets.
@@ -34,7 +37,8 @@ def scan():
                     return os.open(name, flags, dir_fd=fd)
 
                 with open("stat", "rb", opener=opener) as f:
-                    state, ppid, pgid, sid, start = parse_stat(f.read())
+                    raw = f.read()
+                    state, ppid, pgid, sid, start = parse_stat(raw)
                 if state == b"Z":
                     continue
                 with open("status", "rb", opener=opener) as f:
@@ -52,6 +56,7 @@ def scan():
             if state == b"D":
                 group["blocked"] += 1
             if int(pid) == pgid:
+                group["launcher"] = raw[raw.index(b"(")+1:raw.rindex(b")")] in LAUNCHERS
                 group["leader_start_ticks"] = start
                 group["leader_ppid"] = ppid
         except (OSError, KeyError, ValueError, IndexError):
@@ -117,7 +122,7 @@ def report(container_anon, allowed):
     included = {g["uid"] for g in groups[:10]}
     hints = groups[:10]
     for g in groups[10:]:
-        if g["uid"] not in included:
+        if g["uid"] not in included or g.get("launcher"):
             hints.append(g)
             included.add(g["uid"])
     return dict(uid_stats=rows, group_hints=hints, missed=missed,

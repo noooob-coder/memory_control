@@ -5,6 +5,7 @@ import time
 GIB = 1 << 30
 PERSONAL = 768 * GIB
 POOL = 1700 * GIB
+RESERVE = 2008 * GIB - POOL
 CG = Path("/sys/fs/cgroup")
 PROXY = ("anon", "shmem", "kernel_stack", "pagetables", "sock", "slab_unreclaimable")
 
@@ -82,12 +83,35 @@ def classify(free, tte):
     return "normal"
 
 
+def reserve_grace(m):
+    """Seconds before escalation, or None when local reserve is intact."""
+    free = m.get("local_estimate")
+    if (m.get("limit") != POOL + RESERVE or free is None or free >= RESERVE
+            or m.get("writeback_pending")):
+        return None
+    if free < 150*GIB or (m["level"] == "critical" and free == m.get("effective_estimate")):
+        return 0
+    return 1 if free < 200*GIB else 3
+
+
 def summarize(rows):
     m = rows[-1]
     free = headroom(m)
     rates, tte = trends(rows)
+    local = local_headroom(m)
+    # Bound the deferral for a dirty-only dip. Never defer below 150 GiB.
+    pending = False
+    if (150*GIB <= local < RESERVE <= local + m["file_dirty"] + m["file_writeback"]
+            and proxy(m) <= POOL and tte is None):
+        since = m["t"]
+        for prior in reversed(rows):
+            if local_headroom(prior) >= RESERVE:
+                break
+            since = prior["t"]
+        pending = m["t"] - since < 10
     return dict(current=m["current"], limit=m["limit"], direct=m["limit"] - m["current"],
-                effective_estimate=free, local_estimate=local_headroom(m),
+                effective_estimate=free, local_estimate=local,
+                reserve_target=RESERVE, writeback_pending=pending,
                 host_available=m["host_available"],
                 anon=m["anon"], shmem=m["shmem"], file=m["file"],
                 dirty=m["file_dirty"], writeback=m["file_writeback"],

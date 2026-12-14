@@ -1,9 +1,8 @@
 """Conservative training job boundary checks. Never read argv or environments."""
 import os
 from typing import NamedTuple
-from users import parse_stat
+from users import LAUNCHERS, parse_stat
 
-LAUNCHERS = {b"torchrun", b"pt_elastic", b"deepspeed", b"accelerate"}
 WORKERS = LAUNCHERS | {b"python", b"python3", b"python3.10", b"pt_data_worker"}
 
 

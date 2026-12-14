@@ -9,7 +9,7 @@ import time
 
 import admin
 import jobs
-from metrics import CG, GIB
+from metrics import CG, GIB, reserve_grace
 from policy import PRESSURE
 from users import accounts
 
@@ -64,6 +64,9 @@ def request(leader, group, packet, tick):
                 effective_estimate=packet["effective_estimate"])
     if decision["reason"] == "personal_limit":
         info.update(limit=decision["limit"], residual_hint=decision["residual_hint"])
+    if decision["reason"] == "global_reserve":
+        info.update(local_estimate=packet["local_estimate"], reserve_target=decision["reserve_target"],
+                    group_raw=decision["group_raw"], grace_s=decision["grace_s"])
     admin.record(leader.uid, "intent", **info)
     return json.dumps(dict(tick=tick, info=info, action=decision["action"],
                            members=[[*m[:6], m.name.decode("ascii"), m.tty] for m in group])).encode()
@@ -90,6 +93,7 @@ class Executor:
         self.leader = leader
         self.fds = {}
         self.deadline = None
+        self.term_at = None
         self.last_approval = None
         self.finished = False
 
@@ -109,15 +113,18 @@ class Executor:
             return None
         info = message["info"]
         urgent = message["action"] == "would_kill"
+        reserve = info["reason"] == "global_reserve"
+        grace = reserve_grace(reading) if reserve else 3
         if (message["action"] not in ("would_kill", "would_term")
-                or info["reason"] not in ("personal_limit", "personal_growth", "local_pressure")
+                or info["reason"] not in ("personal_limit", "personal_growth", "local_pressure", "global_reserve")
+                or grace is None or (reserve and urgent and grace != 0)
                 or (info["reason"] == "personal_limit" and
                     (urgent or info["residual_hint"] < info["limit"] or reading.get("anon",0) < info["limit"]))
                 or not 0 <= now - message["tick"] <= 1 or reading.get("sample_gap")
                 or reading["level"] == "unknown" or reading["limit"] != 2008*GIB
                 or (info["reason"] == "local_pressure" and (reading["level"] not in PRESSURE
                     or reading["local_estimate"] >= 250*GIB))
-                or (urgent and (reading["level"] not in ("critical", "emergency")
+                or (urgent and not reserve and (reading["level"] not in ("critical", "emergency")
                     or reading["local_estimate"] >= 250*GIB))):
             return None
         group = tuple(map(decode, message["members"]))
@@ -128,6 +135,8 @@ class Executor:
             self.close()
             return None
         self.last_approval = now
+        if self.term_at is not None:
+            self.deadline = self.term_at + grace
         if self.deadline is not None and now < self.deadline and not urgent:
             return None
         sig = signal.SIGKILL if urgent or self.deadline is not None else signal.SIGTERM
@@ -153,7 +162,8 @@ class Executor:
                 result["sent"] += 1
             result["status"] = "sent"
             if sig == signal.SIGTERM:
-                self.deadline = time.monotonic() + 3
+                self.term_at = time.monotonic()
+                self.deadline = self.term_at + grace
             else:
                 self.finished = True
         except (OSError, ValueError, StopIteration, IndexError) as exc:

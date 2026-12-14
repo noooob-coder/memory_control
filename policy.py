@@ -1,6 +1,6 @@
 """Read-only policy. Evidence is not permission to send a signal."""
 import jobs
-from metrics import GIB, PERSONAL
+from metrics import GIB, PERSONAL, RESERVE, reserve_grace
 from review import rss
 
 PRESSURE = ("danger", "emergency", "critical")
@@ -24,6 +24,12 @@ def decide(row, grants):
                 else "high" if raw >= 704 * GIB else "watch")
         result["reviews"].append(dict(uid=uid, flag=flag, limit=limit, raw=raw,
                                       residual_hint=stats["residual_hint"]))
+    grace = reserve_grace(row)
+    if grace is not None:
+        if grace and row.get("baseline_only"):
+            return dict(result, action="hold", reason="reserve_baseline")
+        return dict(result, action="rank", reason="global_reserve", urgent=grace == 0,
+                    grace_s=grace, reserve_target=RESERVE)
     pressure = row["level"] in PRESSURE
     if pressure or result["reviews"] or row["shm"]["level"] != "normal":
         result.update(action="alert", reason="pressure" if pressure else
@@ -80,11 +86,43 @@ def growth_candidate(row, result, over, local):
                 interval_s=recent["interval_s"], anon_shmem_delta=growth)
 
 
-def evaluate(row, grants, previous):
+def ranked_job(row, retired, active, previous):
+    # Ranking is by group anon + shmem, not per-UID totals or recent growth.
+    # A tied group keeps its order even if /proc enumeration changes.
+    def priority(g):
+        same = bool(previous and previous[0].uid == g["uid"] and previous[0].pid == g["pgid"]
+                    and previous[0].start == g.get("leader_start_ticks"))
+        return -rss(g), not same, g["uid"], g["pgid"]
+
+    candidates = sorted(row["group_hints"], key=priority)
+    for g in candidates:
+        uid = g["uid"]
+        if (uid <= 0 or uid not in row["uid_stats"] or not g.get("launcher", True)
+                or "leader_start_ticks" not in g or g.get("blocked")
+                or not 0 < rss(g) <= rss(row)):
+            continue
+        key = (uid, g["pgid"], g["leader_start_ticks"])
+        if key in retired or (active and active != key):
+            continue
+        target = {k:g[k] for k in ("uid","sid","pgid","leader_start_ticks")}
+        group = jobs.members(target)
+        if group:
+            return target, group, rss(g)
+    return None, (), 0
+
+
+def evaluate(row, grants, previous, retired=(), active=None):
     decision = decide(row, grants)
     group = ()
-    if decision["action"] == "candidate":
+    if decision["action"] == "rank":
+        target, group, size = ranked_job(row, retired, active, previous)
+        if group:
+            decision.update(action="candidate", target=target, group_raw=size)
+        else:
+            decision.update(action="alert", reason="reserve_no_verified_job")
+    elif decision["action"] == "candidate":
         group = jobs.members(decision["target"])
+    if decision["action"] == "candidate":
         if not group:
             decision.update(action="hold", reason="unverified_job")
         elif group != previous:

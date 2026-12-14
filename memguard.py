@@ -143,7 +143,11 @@ def guardian(channel, samples, mode="observe", leader=None):
             annotate(history, tick, packet)
             if mode != "observe":
                 try:
-                    confirmed = evaluate(packet, admin.limits(), confirmed)
+                    if auto:
+                        active = executor.key(leader) if leader else None
+                        confirmed = evaluate(packet, admin.limits(), confirmed, retired, active)
+                    else:
+                        confirmed = evaluate(packet, admin.limits(), confirmed)
                 except admin.ERRORS:
                     confirmed = ()
                     packet["decision"] = dict(action="hold", reason="policy_unavailable")

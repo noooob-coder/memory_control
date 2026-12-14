@@ -55,6 +55,34 @@ class Engine(unittest.TestCase):
         return self.engine.advance(proposal(self.group, t, urgent),
                                    reading("critical" if urgent else "danger"))
 
+    def reserve(self, now, free, urgent=False):
+        self.clock.return_value = now
+        msg = proposal(self.group,now,urgent)
+        msg["info"]["reason"] = "global_reserve"
+        current = dict(reading(), local_estimate=free*GIB, effective_estimate=free*GIB)
+        return self.engine.advance(msg,current)
+
+    def test_reserve_rechecks_before_kill(self):
+        self.assertIsNone(self.reserve(10,308))
+        self.assertIsNone(self.reserve(10,205,True))
+        self.open.assert_not_called()
+        self.assertEqual(self.reserve(10,180)["signal"],"SIGTERM")
+        self.assertIsNone(self.reserve(10.6,180))
+        self.assertIsNone(self.reserve(11,310))
+        self.assertEqual(self.send.call_count,2)
+
+    def test_reserve_shortens_deadline(self):
+        self.assertEqual(self.reserve(10,268)["signal"],"SIGTERM")
+        self.assertIsNone(self.reserve(10.6,180))
+        self.assertEqual(self.reserve(11,180)["signal"],"SIGKILL")
+        self.assertEqual(self.open.call_count,2)
+
+    def test_reserve_grace_three_seconds(self):
+        self.assertEqual(self.reserve(10,260)["signal"],"SIGTERM")
+        for t in (10.5,11,11.5,12,12.5,12.99):
+            self.assertIsNone(self.reserve(t,260))
+        self.assertEqual(self.reserve(13,260)["signal"],"SIGKILL")
+
     def test_deadline_reuses_handles(self):
         self.assertEqual(self.step(10)["sent"], 2)
         for t in (10.8, 11.6, 12.4, 12.999):
@@ -320,7 +348,10 @@ class Isolated(unittest.TestCase):
     def test_real_quota_term_led_upgrade_no_pressure(self):
         self.run_auto_child(True)
 
-    def run_auto_child(self, quota):
+    def test_real_static_reserve_while_individual_under_limit(self):
+        self.run_auto_child(False, reserve=True)
+
+    def run_auto_child(self, quota, reserve=False):
         # Replace memory readings only. Use the control channel, real procfs,
         # audit, identity checks and pidfd delivery for this isolated child.
         p, manual = self.child(True)
@@ -331,6 +362,8 @@ class Isolated(unittest.TestCase):
             current = round((time.monotonic()-start)*10*GIB)
             if quota:
                 current = -900*GIB
+            if reserve:
+                current = -72*GIB
             return dict(t=time.monotonic(),limit=2008*GIB, current=1900*GIB+current,
                         host_available=1000*GIB,anon=1800*GIB+current,shmem=0,
                         file=0,file_dirty=0,file_writeback=0,active_file=0,inactive_file=0,
@@ -360,5 +393,9 @@ class Isolated(unittest.TestCase):
             self.assertEqual([e["signal"] for e in events],["SIGTERM","SIGKILL"])
             self.assertTrue(all(e["reason"]=="personal_limit" and e["level"]=="normal"
                                 and e["limit"]==768*GIB for e in events))
-        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)]*(2 if quota else 1))
+        if reserve:
+            self.assertEqual([e["signal"] for e in events],["SIGTERM","SIGKILL"])
+            self.assertTrue(all(e["reason"]=="global_reserve" and e["grace_s"]==1
+                                and e["group_raw"]<768*GIB for e in events))
+        self.assertEqual([(e["pgid"],e["sent"]) for e in events],[(p.pid,1)]*(2 if quota or reserve else 1))
         self.assertEqual(admin.events(m.uid)[0]["kind"],"result")
